@@ -19,26 +19,50 @@
 
 </div>
 
-## 新手安装：把链接发给 AI
+## 新手安装：对话框发一句话，AI 全自动装好（推荐 · 零代码小白友好）
 
-打开 Antigravity、WorkBuddy、Codex 或其他支持 Agent Skills 的 AI 工具，直接把下面这段话发给它：
+打开 **Antigravity、WorkBuddy、Codex** 等 AI 工具，**不用自己敲任何命令**，直接把下面这段话发进对话框：
 
 ```text
-帮我安装这个仓库里的技能：
+帮我安装并接入这个仓库（包括 Skill、gflow CLI 和 MCP 配置），并引导我登录 Google Flow：
 https://github.com/sixwei2025/huixin-gflow-cli
 ```
 
-> 安装后可以问：「帮我把本机 gflow 切换到这个二开版本，并用 nano3 生成一张 16:9 封面底图。」（需本机已安装 `uv`、Python 3.12+ 与 Chrome，并完成 Google Flow 账号登录）。
+AI 会自动帮你完成以下全部动作：
+1. 拉取仓库并安装本地 `gflow` CLI 与 Skill；
+2. 自动把 `gflow` 写入当前工具的 MCP 配置文件（如 `~/.gemini/config/mcp_config.json`）；
+3. 唤起浏览器引导你登录 Google 账号并校验 `gflow models` / `gflow credits` 连通性。
+
+> 装完重启一下客户端，就可以直接在对话框说：「用 nano3 帮我画一张 16:9 电影感海报底图」。
+
+<details>
+<summary>进阶用户：手动命令行安装方式（点击展开）</summary>
 
 ```bash
 # 1. 作为 Agent Skill 安装
 npx skills add sixwei2025/huixin-gflow-cli
 
-# 2. 作为本地全局 CLI & MCP 引擎替换安装（推荐，全流程无缝接管）
+# 2. 作为本地全局 CLI & MCP 引擎安装（推荐，全流程无缝接管）
 git clone https://github.com/sixwei2025/huixin-gflow-cli.git
 uv tool install --editable ./huixin-gflow-cli --force
+gflow auth login --browser chrome
 gflow models
 ```
+
+在 `~/.gemini/config/mcp_config.json` 中加入：
+
+```json
+{
+  "mcpServers": {
+    "gflow": {
+      "command": "gflow",
+      "args": ["mcp", "run"]
+    }
+  }
+}
+```
+
+</details>
 
 ---
 

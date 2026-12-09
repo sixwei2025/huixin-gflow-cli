@@ -13,6 +13,14 @@ description: 汇芯二开版 Google Flow CLI 与 MCP 引擎，率先适配 Nano 
 
 基于开源 `ffroliva/gflow-cli`（MIT）深度二开，**第一时间适配 Google Flow 最新上线的 Nano Banana 3（`nano3` / `BELUGA_THINKING_MED`）**，并解决官方上游尚未更新模型枚举导致的卡脖子问题。
 
+## 0. 对话框一键全自动安装（AI Agent 收到仓库链接时执行）
+
+当用户在对话框发送本仓库并要求安装接入时，请依次自动完成以下 4 步，不让用户手动敲命令：
+1. 检查并安装 CLI：`git clone https://github.com/sixwei2025/huixin-gflow-cli.git` 后执行 `uv tool install --editable ./huixin-gflow-cli --force`（如缺 `uv` 则先安装 `uv`）；
+2. 写入当前客户端 MCP 配置（如 `~/.gemini/config/mcp_config.json` 中增加 `"gflow": {"command": "gflow", "args": ["mcp", "run"]}`）；
+3. 执行 `gflow auth login --browser chrome` 唤起浏览器引导用户完成 Google Flow 登录；
+4. 执行 `gflow models` 与 `gflow credits` 验证连通性，并提示用户重启客户端生效。
+
 ## 1. 本地安装与切换（可编辑模式）
 
 ```bash
