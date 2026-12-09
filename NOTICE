@@ -1,0 +1,17 @@
+# NOTICE
+
+## Upstream Attribution
+
+This repository (`huixin-gflow-cli`, maintained by 袁六伟 · 台州汇芯) is an open-source fork and enhancement of:
+
+- **Original Project**: [`ffroliva/gflow-cli`](https://github.com/ffroliva/gflow-cli)
+- **Original Author**: Flavio Oliva (`ffroliva`)
+- **Original License**: MIT License
+
+We gratefully acknowledge Flavio Oliva and all contributors to `ffroliva/gflow-cli` for building the underlying Google Flow CLI, Playwright/HTTP transport, reCAPTCHA token handling, and MCP server architecture.
+
+## Modifications by 袁六伟 · 台州汇芯 (2026-12-09)
+
+- Captured and verified live `HTrJv` catalog entries on `flow.google.com`, adding first-class support for **Nano Banana 3** (`paper_volcano` / `BELUGA_THINKING_MED`, aliases `nano3`, `nano-3`, `nano-banana-3`).
+- Updated image model registry, batch validation, UI selectors, and catalog drift rules (`upsampler_e`) while preserving full compatibility with upstream commands and MCP tools.
+- Added Agent Skills (`SKILL.md`) specification and Chinese production documentation.
