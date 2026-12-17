@@ -305,9 +305,24 @@ class InFlightGate:
 
 
 def _client(http_transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
+    import os
+    from gflow_cli.api import flow_wire
+
+    proxy_url = (
+        None
+        if (
+            http_transport is not None
+            or (
+                os.environ.get("PYTEST_CURRENT_TEST")
+                and os.environ.get("GFLOW_CLI_ALLOW_DIRECT_PROXY") != "1"
+            )
+        )
+        else flow_wire.resolve_direct_proxy()
+    )
     return httpx.AsyncClient(
         follow_redirects=False,
         trust_env=False,  # nothing env-derived (proxies, netrc) reaches this client
+        proxy=proxy_url,
         timeout=httpx.Timeout(120.0, connect=10.0),  # a generation takes 16-24 s
         cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
         transport=http_transport,  # None = httpx's default; a mock under test

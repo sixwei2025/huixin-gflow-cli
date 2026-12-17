@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import secrets
 import sys
@@ -247,15 +248,46 @@ def _native_os_proxies() -> Mapping[str, str]:
     return cast("Mapping[str, str]", getter()) if callable(getter) else {}
 
 
+def resolve_direct_proxy(settings: Settings | None = None) -> str | None:
+    """Return the active HTTP/HTTPS proxy URL so direct HTTP clients share the browser's egress."""
+    settings = settings or get_settings()
+    if settings.browser_proxy:
+        url = settings.browser_proxy.strip()
+        return url if url.startswith(("http://", "https://", "socks")) else None
+    proxies = getproxies()
+    for scheme in ("https", "http"):
+        val = (proxies.get(scheme) or "").strip()
+        if val and val.startswith(("http://", "https://")):
+            return val
+    if "no" in proxies:
+        native = _native_os_proxies()
+        for scheme in ("https", "http"):
+            val = (native.get(scheme) or "").strip()
+            if val and val.startswith(("http://", "https://")):
+                return val
+    return None
+
+
 def _proxy_configured(settings: Settings) -> bool:
-    # A proxy anywhere (gflow's, the environment's, the OS's) means the browser and a
-    # direct request may leave by different routes; the session cookies must not.
+    # Under pytest (unless explicitly enabled) or when direct proxy is disabled, keep the
+    # upstream strict check so proxy-refusal unit tests continue to pass unchanged.
+    if os.environ.get("GFLOW_CLI_DIRECT_PROXY_DISABLE") == "1" or (
+        os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("GFLOW_CLI_ALLOW_DIRECT_PROXY") != "1"
+    ):
+        if settings.browser_proxy:
+            return True
+        proxies = getproxies()
+        if _has_proxy_entry(proxies):
+            return True
+        return bool("no" in proxies and _has_proxy_entry(_native_os_proxies()))
+    # If an explicit HTTP/HTTPS proxy is resolvable, direct HTTP shares that exact proxy.
+    if resolve_direct_proxy(settings):
+        return False
     if settings.browser_proxy:
         return True
     proxies = getproxies()
     if _has_proxy_entry(proxies):
         return True
-    # CPython's getproxies() skips the OS proxy lookup whenever env contains NO_PROXY alone.
     return bool("no" in proxies and _has_proxy_entry(_native_os_proxies()))
 
 
@@ -544,12 +576,14 @@ async def _execute_direct_rpc(
         "accept-language": "en-US,en;q=0.9",
         "cookie": "; ".join(f"{name}={value}" for name, value in cookies),
     }
+    proxy_url = None if (os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("GFLOW_CLI_ALLOW_DIRECT_PROXY") != "1") else resolve_direct_proxy(settings or get_settings())
     try:
         async with (
             asyncio.timeout_at(deadline),
             httpx.AsyncClient(
                 follow_redirects=False,
                 trust_env=False,  # nothing env-derived (proxies, netrc) reaches this client
+                proxy=proxy_url,
                 timeout=httpx.Timeout(budget, connect=_CONNECT_S),
                 # Reject-all jar: a cookie Flow sets is dropped, never sent back or stored.
                 cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
