@@ -33,7 +33,12 @@ from gflow_cli.api.transports.migrated_composer import MigratedComposer
 from gflow_cli.api.transports.ui_automation import UiAutomationTransport
 from gflow_cli.api.video import Aspect, GenerateVideoRequest, Mode, VideoModel, VideoResult
 from gflow_cli.config import reset_settings
-from gflow_cli.errors import FlowHostMigratedError, UiSelectorDriftError
+from gflow_cli.errors import (
+    FlowHostMigratedError,
+    TransportTimeoutError,
+    UiSelectorDriftError,
+)
+from gflow_cli.mcp import image_tools
 from gflow_cli.mcp import tools as mcp_tools
 
 pytestmark = pytest.mark.e2e
@@ -41,6 +46,11 @@ pytestmark = pytest.mark.e2e
 _PROJECT_ENV = "GFLOW_CLI_E2E_PROJECT"
 _PROMPT = "a teal origami crane on a wooden table, slow push in"
 _POLL_TIMEOUT_S = 600.0
+# ogiZ0b serves flow-content.google; the Z9cAtf/iFxMud wire serves lh3 /asb/ (#1954).
+_IMAGE_URL_PREFIXES = (
+    "https://flow-content.google/image/",
+    "https://lh3.googleusercontent.com/asb/",
+)
 
 
 def _project_id() -> str:
@@ -222,6 +232,78 @@ async def test_e2e_end_frame_binds_the_second_chip_and_submits_interpolation(
     # `*_first_last*`, Omni 1.2 `*_i2v_fl_*` (#1178).
     fl = migrated_composer._I2V_FIRST_LAST_TOKEN  # pyright: ignore[reportPrivateUsage]
     assert "interpolation" in key or "first_last" in key or fl.search(key), hit
+
+
+@pytest.mark.asyncio
+@pytest.mark.e2e_auth
+async def test_e2e_i2v_omni_submit_reaches_the_observer_at_zero_cost_1990(
+    e2e_profile_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """$0 (#1990): a real ``omni-1.2-flash`` i2v submit through ``submit_and_observe``.
+
+    Every POST that carries this run's upload, a submit rpc or a video model key is aborted
+    in the browser, on any endpoint, so Flow receives no submit. Asserts which rpc carried
+    it and that the observer's timeout names what it saw.
+    """
+    project = _project_id()
+    _set_flow_host(monkeypatch, None)
+    start = _write_reference(tmp_path / "e2e-1990.png")
+    request = GenerateVideoRequest(
+        prompt=_PROMPT,
+        mode=Mode.I2V,
+        model=VideoModel.OMNI_1_2_FLASH,
+        aspect=Aspect.PORTRAIT,
+        duration=5,
+        start_image=start,
+    )
+    transport = UiAutomationTransport()
+    aborted: list[tuple[str, list[str]]] = []
+    try:
+        await transport.setup(e2e_profile_dir)
+        page = transport._page  # noqa: SLF001 - the e2e reads the live page
+        assert page is not None
+        composer = MigratedComposer()
+        await composer.ensure_editor(page, project, timeout_s=45.0)
+        await composer.apply_video_settings(page, request)
+        start_id = await composer.attach_start_frame(page, project, start)
+        await composer.send_prompt(page, _PROMPT)
+
+        async def never_send_this_run(route: Any, sent: Any) -> None:
+            body = migrated_composer.request_body(sent)
+            url = str(sent.url)
+            ids = batch_rpcids(url_rpcids(url), body)
+            # Abort on any sign of a submit: the upload, a known submit rpc, a video key,
+            # or a batchexecute whose body cannot be read.
+            if sent.method == "POST" and (
+                ("batchexecute" in url and not body)
+                or start_id in body
+                or set(ids) & set(SUBMIT_RPCS)
+                or migrated_composer.MODEL_KEY.search(body)
+            ):
+                aborted.append((url.split("?")[0], ids))
+                await route.abort()  # never reaches Flow
+                return
+            await route.fallback()
+
+        # Installed before the driver's guard, so it runs after it.
+        await page.route("**/*", never_send_this_run)
+        with pytest.raises(TransportTimeoutError) as ei:
+            await composer.submit_and_observe(
+                page,
+                poll_timeout_s=15.0,
+                on_started=None,
+                project_id=project,
+                expect_media_id=start_id,
+            )
+    finally:
+        await transport.teardown()
+
+    print(f"\naborted: {[(u.rsplit('/', 1)[-1], ids) for u, ids in aborted]}\n{ei.value.detail}")
+    submits = {i for _, ids in aborted for i in ids if i in SUBMIT_RPCS}
+    assert submits, (aborted, str(ei.value))
+    # The message opens by listing every submit rpc, so read only what it saw.
+    _, marker, seen = ei.value.detail.partition("rpcs seen: ")
+    assert marker and all(i in seen for i in submits), ei.value.detail
 
 
 def _submit_rpcid(url: str, body: str) -> str | None:
@@ -591,7 +673,7 @@ async def test_e2e_t2i_runs_on_a_moved_account(
         image = await client.generate_image(project_id=project, req=req)
 
     assert image.media_name and image.workflow_id
-    assert image.fife_url.startswith("https://flow-content.google/image/")
+    assert image.fife_url.startswith(_IMAGE_URL_PREFIXES)
     assert image.dimensions[0] > 0 and image.dimensions[1] > 0
     _assert_image_route(install_log_capture, image.route)
     events = [str(e.get("event")) for e in install_log_capture.entries]
@@ -686,7 +768,7 @@ async def test_e2e_mcp_unported_image_form_is_refused_by_name(
     mints = _spy_on_client_mint(monkeypatch)
     profile = os.environ["GFLOW_CLI_E2E_PROFILE"].strip()
 
-    result = await mcp_tools.gflow_generate_image(
+    result = await image_tools.gflow_generate_image(
         prompt="a red cube",
         model="imagen4",
         profile=profile,
@@ -714,7 +796,7 @@ async def test_e2e_mcp_i2i_runs_on_the_migrated_host(
     profile = os.environ["GFLOW_CLI_E2E_PROFILE"].strip()
     reference = _write_reference(tmp_path / "migrated-mcp-i2i.png")
 
-    result = await mcp_tools.gflow_generate_image(
+    result = await image_tools.gflow_generate_image(
         prompt="turn the gradient reference into a folded-paper landscape",
         model="nano-pro",
         aspect="16:9",
@@ -740,7 +822,7 @@ async def test_e2e_mcp_t2i_reports_the_seed_flow_used(
     del e2e_profile_dir
     project = _project_id()
     _set_flow_host(monkeypatch, None)
-    result = await mcp_tools.gflow_generate_image(
+    result = await image_tools.gflow_generate_image(
         prompt="a single smooth grey pebble on white sand",
         profile=os.environ["GFLOW_CLI_E2E_PROFILE"].strip(),
         project=project,
@@ -781,7 +863,7 @@ async def test_e2e_t2i_binds_nano2_lite_on_the_migrated_host(
             pytest.skip("profile is not on the migrated host")
         image = await client.generate_image(project_id=project, req=req)
 
-    assert image.media_name and image.fife_url.startswith("https://flow-content.google/image/")
+    assert image.media_name and image.fife_url.startswith(_IMAGE_URL_PREFIXES)
     picks = _selected(
         install_log_capture,
         "migrated.image_model_selected",
@@ -803,7 +885,7 @@ async def test_e2e_mcp_t2i_accepts_the_nano2_lite_alias(
     del e2e_profile_dir
     project = _project_id()
     _set_flow_host(monkeypatch, None)
-    result = await mcp_tools.gflow_generate_image(
+    result = await image_tools.gflow_generate_image(
         prompt="a teal origami crane on a wooden table",
         model="nano2-lite",
         aspect="16:9",
@@ -822,6 +904,68 @@ async def test_e2e_mcp_t2i_accepts_the_nano2_lite_alias(
 
 @pytest.mark.asyncio
 @pytest.mark.e2e_image
+async def test_e2e_t2i_binds_nano3_on_the_migrated_host(
+    e2e_profile_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    install_log_capture: structlog.testing.LogCapture,
+) -> None:
+    """#1922: `--model nano3` reaches the UI picker at 16:9 and picks Nano Banana 3."""
+    project = _project_id()
+    _set_flow_host(monkeypatch, None)
+    req = GenerateImageRequest(
+        prompt="a teal origami crane on a wooden table",
+        aspect=ImageAspect.LANDSCAPE,
+        model=ImageModel.BELUGA_THINKING_MED,
+    )
+    async with FlowApiClient(profile_dir=e2e_profile_dir, out_dir=tmp_path) as client:
+        page = client._page  # noqa: SLF001 - the e2e reads the live page
+        assert page is not None
+        if flow_host_kind(page.url) != "migrated":
+            pytest.skip("profile is not on the migrated host")
+        image = await client.generate_image(project_id=project, req=req)
+
+    assert image.media_name and image.fife_url.startswith(_IMAGE_URL_PREFIXES)
+    picks = _selected(
+        install_log_capture,
+        "migrated.image_model_selected",
+        "migrated.image_model_already_selected",
+    )
+    assert picks, "no model-picker event: the picker step never ran"
+    assert picks[-1]["requested"] == "BELUGA_THINKING_MED", picks
+    assert "Nano Banana 3" in str(picks[-1]["model"]), picks
+
+
+@pytest.mark.asyncio
+@pytest.mark.e2e_image
+async def test_e2e_mcp_t2i_accepts_the_nano3_alias(
+    e2e_profile_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    install_log_capture: structlog.testing.LogCapture,
+) -> None:
+    """#1922 MCP twin: the `nano3` alias survives the queue payload and the worker."""
+    del e2e_profile_dir
+    project = _project_id()
+    _set_flow_host(monkeypatch, None)
+    result = await image_tools.gflow_generate_image(
+        prompt="a teal origami crane on a wooden table",
+        model="nano3",
+        aspect="16:9",
+        profile=os.environ["GFLOW_CLI_E2E_PROFILE"].strip(),
+        project=project,
+        wait=True,
+    )
+    assert result["status"] == "completed", result
+    picks = _selected(
+        install_log_capture,
+        "migrated.image_model_selected",
+        "migrated.image_model_already_selected",
+    )
+    assert picks and picks[-1]["requested"] == "BELUGA_THINKING_MED", picks
+
+
+@pytest.mark.asyncio
+@pytest.mark.e2e_image
 async def test_e2e_mcp_t2i_accepts_the_nano2_1_alias(
     e2e_profile_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -831,7 +975,7 @@ async def test_e2e_mcp_t2i_accepts_the_nano2_1_alias(
     del e2e_profile_dir
     project = _project_id()
     _set_flow_host(monkeypatch, None)
-    result = await mcp_tools.gflow_generate_image(
+    result = await image_tools.gflow_generate_image(
         prompt="a teal origami crane on a wooden table",
         model="nano2.1",
         aspect="16:9",

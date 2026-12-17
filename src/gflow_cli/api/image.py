@@ -138,9 +138,9 @@ def exit_if_partial(images: Sequence[GeneratedImage], saved_paths: Sequence[Path
 
 #: #1534: a saved image smaller than this is probably a placeholder or an error image.
 TINY_IMAGE_BYTES = 8 * 1024
-#: #1534: Flow's sizes are near, not exact, ratios (1376x768 for 16:9 is 0.8 % off) and
-#: some are unmeasured; the closest supported ratios are 25 % apart, so 10 % still catches one.
-_ASPECT_TOLERANCE = 0.10
+#: #1534: Flow's sizes are near, not exact, ratios (1376x768 for 16:9 is 0.8 % off); the
+#: closest supported ratios (4:5 vs 3:4, 5:4 vs 4:3) are 6.25 % apart, so 5 % catches one.
+_ASPECT_TOLERANCE_PCT = 5
 
 
 def saved_images_warnings(
@@ -151,7 +151,7 @@ def saved_images_warnings(
 ) -> list[dict[str, Any]]:
     """#1534: check each saved image against its request; warnings only, the file is kept.
 
-    ``aspect_mismatch`` (decoded size off the requested ratio by more than 10 %),
+    ``aspect_mismatch`` (decoded size off the requested ratio by more than 5 %),
     ``echoed_reference`` (byte-identical to a local reference: ``reference_files``, the
     request's ``ref_paths``, or a ref's ``local_path``/``local_sha256``) and ``tiny_file``
     (under 8 KB). Zero cost: one read of a file just written, no network. Advisory: an
@@ -217,7 +217,7 @@ def _image_warnings(data: bytes, want: str | None, refs: set[str]) -> list[dict[
     if want is not None and (size := image_dimensions(data)) is not None:
         w, h = size if jpeg_exif_orientation(data) < 5 else size[::-1]  # displayed size
         a, b = (int(x) for x in want.split(":"))
-        if abs(w * b / (h * a) - 1) > _ASPECT_TOLERANCE:
+        if abs(w * b - h * a) * 100 > h * a * _ASPECT_TOLERANCE_PCT:
             found.append({"type": "aspect_mismatch", "requested": want, "width": w, "height": h})
     if refs and hashlib.sha256(data).hexdigest() in refs:
         found.append({"type": "echoed_reference"})
@@ -235,7 +235,12 @@ def describe_result_warning(warning: Mapping[str, Any]) -> str:
         return f"Warning: {media} is {got}, not the requested {warning['requested']}."
     if kind == "echoed_reference":
         return f"Warning: {media} is byte-identical to a reference image."
-    if kind in ("project_title_unconfirmed", "character_media_unread"):
+    if kind in (
+        "project_title_unconfirmed",
+        "character_media_unread",
+        "character_image_download_failed",
+        "catalog_not_updated",
+    ):
         return f"Warning: {warning['message']}"
     return f"Warning: {media} is only {warning.get('bytes')} bytes; it may be a placeholder."
 
@@ -243,9 +248,9 @@ def describe_result_warning(warning: Mapping[str, Any]) -> str:
 class Aspect(StrEnum):
     """Image aspect ratio — wire format `IMAGE_ASPECT_RATIO_*`.
 
-    PORTRAIT (9:16) and LANDSCAPE_FOUR_THREE (4:3) and SQUARE (1:1) confirmed
-    by samples. LANDSCAPE (16:9) and PORTRAIT_THREE_FOUR (3:4) inferred from
-    naming pattern; verify on first capture.
+    The five classic ratios (9:16, 16:9, 1:1, 4:3, 3:4) have measured direct-HTTP
+    wire codes. The nine additional ratios (#1967) are selected through Flow's
+    `flow.google.com` aspect dropdown.
     """
 
     PORTRAIT = "IMAGE_ASPECT_RATIO_PORTRAIT"
@@ -255,6 +260,16 @@ class Aspect(StrEnum):
     LANDSCAPE_FOUR_THREE = "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE"
     # inferred by naming pattern; verify on first capture
     PORTRAIT_THREE_FOUR = "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR"
+    # Additional Flow aspect-dropdown ratios (#1967; UI-routed, direct wire unmeasured)
+    LANDSCAPE_EIGHT_ONE = "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE"
+    LANDSCAPE_FOUR_ONE = "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE"
+    LANDSCAPE_TWENTY_ONE_NINE = "IMAGE_ASPECT_RATIO_LANDSCAPE_TWENTY_ONE_NINE"
+    LANDSCAPE_THREE_TWO = "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO"
+    LANDSCAPE_FIVE_FOUR = "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR"
+    PORTRAIT_ONE_EIGHT = "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT"
+    PORTRAIT_ONE_FOUR = "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR"
+    PORTRAIT_TWO_THREE = "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE"
+    PORTRAIT_FOUR_FIVE = "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE"
 
     @classmethod
     def from_cli(cls, cli: str | None) -> Aspect:
@@ -282,10 +297,10 @@ class Model(StrEnum):
     """
 
     NARWHAL = "NARWHAL"
-    BELUGA_THINKING_MED = "BELUGA_THINKING_MED"
     GEM_PIX_2 = "GEM_PIX_2"
     IMAGEN_3_5 = "IMAGEN_3_5"
     HARBOR_SEAL = "HARBOR_SEAL"
+    BELUGA_THINKING_MED = "BELUGA_THINKING_MED"
 
     @classmethod
     def from_cli(cls, cli: str | None) -> Model:
@@ -361,6 +376,15 @@ _ASPECT_FROM_CLI: Mapping[str, Aspect] = MappingProxyType(
         "1:1": Aspect.SQUARE,
         "4:3": Aspect.LANDSCAPE_FOUR_THREE,
         "3:4": Aspect.PORTRAIT_THREE_FOUR,
+        "8:1": Aspect.LANDSCAPE_EIGHT_ONE,
+        "4:1": Aspect.LANDSCAPE_FOUR_ONE,
+        "21:9": Aspect.LANDSCAPE_TWENTY_ONE_NINE,
+        "3:2": Aspect.LANDSCAPE_THREE_TWO,
+        "5:4": Aspect.LANDSCAPE_FIVE_FOUR,
+        "1:8": Aspect.PORTRAIT_ONE_EIGHT,
+        "1:4": Aspect.PORTRAIT_ONE_FOUR,
+        "2:3": Aspect.PORTRAIT_TWO_THREE,
+        "4:5": Aspect.PORTRAIT_FOUR_FIVE,
     },
 )
 ASPECT_TO_CLI: Mapping[Aspect, str] = MappingProxyType({v: k for k, v in _ASPECT_FROM_CLI.items()})
@@ -377,17 +401,6 @@ _MODEL_FROM_CLI: Mapping[str, Model] = MappingProxyType(
         "nano-banana-2": Model.NARWHAL,
         "nano_banana_2": Model.NARWHAL,
         "nanobanana2": Model.NARWHAL,
-        # BELUGA_THINKING_MED — Nano Banana 3 (family: paper_volcano)
-        "beluga_thinking_med": Model.BELUGA_THINKING_MED,
-        "beluga-thinking-med": Model.BELUGA_THINKING_MED,
-        "paper_volcano": Model.BELUGA_THINKING_MED,
-        "paper-volcano": Model.BELUGA_THINKING_MED,
-        "nano3": Model.BELUGA_THINKING_MED,
-        "nano-3": Model.BELUGA_THINKING_MED,
-        "nano_3": Model.BELUGA_THINKING_MED,
-        "nano-banana-3": Model.BELUGA_THINKING_MED,
-        "nano_banana_3": Model.BELUGA_THINKING_MED,
-        "nanobanana3": Model.BELUGA_THINKING_MED,
         # GEM_PIX_2 — Nano Banana Pro
         "gem_pix_2": Model.GEM_PIX_2,
         "gem-pix-2": Model.GEM_PIX_2,
@@ -404,6 +417,14 @@ _MODEL_FROM_CLI: Mapping[str, Model] = MappingProxyType(
         "nanobanana2lite": Model.HARBOR_SEAL,
         "nano-lite": Model.HARBOR_SEAL,
         "nano_lite": Model.HARBOR_SEAL,
+        # BELUGA_THINKING_MED — Nano Banana 3 (catalog family: paper_volcano)
+        "beluga_thinking_med": Model.BELUGA_THINKING_MED,
+        "beluga-thinking-med": Model.BELUGA_THINKING_MED,
+        "nano3": Model.BELUGA_THINKING_MED,
+        "nano-3": Model.BELUGA_THINKING_MED,
+        "nano-banana-3": Model.BELUGA_THINKING_MED,
+        "nano_banana_3": Model.BELUGA_THINKING_MED,
+        "nanobanana3": Model.BELUGA_THINKING_MED,
         # IMAGEN_3_5 — Imagen 4 (no longer in Flow's menu since 2026-08-26)
         "imagen_3_5": Model.IMAGEN_3_5,
         "imagen-3-5": Model.IMAGEN_3_5,
@@ -417,29 +438,33 @@ _MODEL_FROM_CLI: Mapping[str, Model] = MappingProxyType(
 MODEL_LABELS: Mapping[Model, str] = MappingProxyType(
     {
         Model.NARWHAL: "Nano Banana 2.1 (labs last showed Nano Banana 2)",
-        Model.BELUGA_THINKING_MED: "Nano Banana 3",
         Model.GEM_PIX_2: "Nano Banana Pro",
         Model.HARBOR_SEAL: "Nano Banana 2 Lite",
+        Model.BELUGA_THINKING_MED: "Nano Banana 3",
         Model.IMAGEN_3_5: "Imagen 4 (not in Flow's menu)",
     },
 )
 
 # Per-model I2I reference-image cap (live-observed). Flow silently keeps only
 # the first N references when more are attached, so the request is rejected up
-# front rather than letting the caller believe every ref was used. NARWHAL
-# (Nano Banana 2) and GEM_PIX_2 (Nano Pro) accept 10; IMAGEN_3_5 (Imagen 4)
-# accepts 3. MAX_IMAGE_REFERENCES is the ceiling for any (incl. future) model.
-MAX_IMAGE_REFERENCES = 10
+# front rather than letting the caller believe every ref was used.
+# BELUGA_THINKING_MED (Nano Banana 3) accepts 14; NARWHAL (Nano Banana 2.1) and
+# GEM_PIX_2 (Nano Pro) accept 10; IMAGEN_3_5 (Imagen 4) accepts 3.
+# MAX_IMAGE_REFERENCES is the ceiling for any (incl. future) model.
+MAX_IMAGE_REFERENCES = 14
+_DEFAULT_IMAGE_REFERENCE_CAP = 10
 _IMAGE_REFERENCE_CAP: Mapping[Model, int] = MappingProxyType(
     {
         Model.NARWHAL: 10,
-        Model.BELUGA_THINKING_MED: 10,
         Model.GEM_PIX_2: 10,
         # ponytail: NOT observed. Lite's cap has never been measured (#787 checked t2i
         # only), so it starts at the lowest cap any Flow image model is known to have.
         # A too-low cap refuses up front; a too-high one silently drops billed refs.
         # Raise it to what a live i2i with 4+ references actually keeps.
         Model.HARBOR_SEAL: 3,
+        # Live-measured on flow.google.com (#1922, matching HTrJv slot 14): 14 refs
+        # complete end-to-end; attaching 15 chips still serializes only 14 on ogiZ0b.
+        Model.BELUGA_THINKING_MED: 14,
         Model.IMAGEN_3_5: 3,
     },
 )
@@ -448,11 +473,11 @@ _IMAGE_REFERENCE_CAP: Mapping[Model, int] = MappingProxyType(
 def reference_cap_for(model: Model) -> int:
     """Maximum number of I2I reference images *model* accepts.
 
-    Unknown/future models fall back to :data:`MAX_IMAGE_REFERENCES` rather than
-    raising, so adding a `Model` member without a cap entry degrades to the
-    ceiling instead of a `KeyError` at request-build time.
+    Unknown/future models fall back to :data:`_DEFAULT_IMAGE_REFERENCE_CAP` (10)
+    rather than raising, avoiding silently allowing uncapped truncation while
+    keeping :data:`MAX_IMAGE_REFERENCES` as the highest cap across mapped models.
     """
-    return _IMAGE_REFERENCE_CAP.get(model, MAX_IMAGE_REFERENCES)
+    return _IMAGE_REFERENCE_CAP.get(model, _DEFAULT_IMAGE_REFERENCE_CAP)
 
 
 def model_aliases(model: Model) -> list[str]:

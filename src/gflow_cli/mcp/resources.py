@@ -51,7 +51,8 @@ async def mcp_guide() -> str:
 # gflow-cli MCP Agent Guide (no-spend mode)
 
 This server runs in NO-SPEND mode: the credit-spending tools
-(`gflow_generate_image`, `gflow_generate_video`, `gflow_upscale_video`,
+(`gflow_generate_image`, `gflow_decompose_image_layers`, `gflow_generate_svg_layers`,
+`gflow_generate_video`, `gflow_upscale_video`,
 `gflow_extend_video`, `gflow_edit_video`, `gflow_movie_run`, `gflow_generate_audio`) are NOT
 registered and any call to them fails as an unknown tool. Do not attempt generation (including
 provider-billed sound generation) or paid upscaling; tell the
@@ -72,7 +73,7 @@ styles and `requires_env`).
 
 ### gflow_list_models
 List the models `model` accepts, with aliases, reference caps, durations, `retires_on`
-(the date Flow retires a video model, or null) and `provenance` (`live` from Flow's
+(the date Flow retires a model, or null) and `provenance` (`live` from Flow's
 `HTrJv` catalog / 24 h snapshot, or `static`). Pass `profile` / `refresh=true` to read
 live dates (no browser, no spend). Prefer a model whose `retires_on` is null.
 
@@ -93,10 +94,19 @@ You have access to the following tools for generating media via Google Flow:
 ### gflow_generate_image
 Generate images using Google Flow's image models.
 - **Models:** nano2 (Nano Banana 2.1, fastest; `nano2.1` also accepted), nano2-lite
-  (Nano Banana 2 Lite), nano-pro (Nano Banana Pro), image4 (Imagen 4, no longer in
-  Flow's menu)
-- **Aspects:** 1:1, 9:16, 16:9, 4:3, 3:4
+  (Nano Banana 2 Lite), nano-pro (Nano Banana Pro), nano3 (Nano Banana 3), image4
+  (Imagen 4, no longer in Flow's menu)
+- **Aspects:** 1:1, 9:16, 16:9, 4:3, 3:4, plus Flow's 9 aspect-dropdown ratios
+  (8:1, 4:1, 21:9, 3:2, 5:4, 1:8, 1:4, 2:3, 4:5; UI-routed on `flow.google.com`)
 - **Count:** 1-4 images per call
+
+### gflow_decompose_image_layers
+Split one image into full-canvas layers (Layer 0 background + transparent RGBA PNGs)
+in a single `flow.google.com` call (`b7qELb`, paid Google AI plan, 0 Veo credits).
+
+### gflow_generate_svg_layers
+Generate a structured layered SVG (`<g>` groups, editable `<text>`, and RGBA PNG layers)
+on `flow.google.com` (`NY6MHc`, up to 14 inputs, paid Google AI plan, 0 Veo credits).
 
 ### gflow_generate_video
 Generate videos using Google's Veo model.
@@ -113,8 +123,9 @@ Continue an existing video (local video file or Flow clip UUID) by one segment o
 
 ### gflow_edit_video
 Edit a local video file or existing Flow clip media UUID using a text prompt on
-`flow.google.com` (Omni models only, single-clip output). Up to 5 `reference_images` with a
-local file; with a media UUID they are refused (exit 11, not ported yet).
+`flow.google.com` (Omni models only). For a local file, accepts 0-5 `reference_images`
+and `count` (1-4 variants in one submit); with an existing media UUID, `reference_images`
+(exit 11) and `count > 1` (exit 36) are refused pre-submit.
 
 ### gflow_movie_run
 Run a multi-scene movie manifest (`gflow://docs/movie`): one billed generation per scene.
@@ -139,7 +150,7 @@ styles and `requires_env`).
 
 ### gflow_list_models
 List the models `model` accepts, with aliases, reference caps, durations, `retires_on`
-(the date Flow retires a video model, or null) and `provenance` (`live` from Flow's
+(the date Flow retires a model, or null) and `provenance` (`live` from Flow's
 `HTrJv` catalog / 24 h snapshot, or `static`). Pass `profile` / `refresh=true` to read
 live dates (no browser, no spend). Prefer a model whose `retires_on` is null.
 
@@ -359,12 +370,14 @@ MCP_DOC_SLUGS: frozenset[str] = frozenset(
         "errors",
         "external-storage",
         "film-image-recipe",
+        "image-to-video",
         "instructions",
         "mcp",
         "media-library",
         "movie",
         "overview",
         "prompt-expansion",
+        "quickstart-zh",
         "security",
         "sponsors",
         "telemetry",

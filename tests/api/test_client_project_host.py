@@ -278,7 +278,7 @@ async def test_migrated_create_closed_while_waiting_for_button_is_safe_to_retry(
     assert caught.value.charged == "no"
     assert caught.value.resolved_next_action() == "retry"
     assert is_retryable(caught.value)
-    capture.assert_awaited_once_with(caught.value, phase="project.create")
+    capture.assert_awaited_once_with(caught.value, phase="project.create", page=client._page)
     rpc.assert_not_awaited()
 
 
@@ -299,7 +299,7 @@ async def test_migrated_create_page_load_timeout_captures_an_incident(
     with pytest.raises(TransportTimeoutError) as caught:
         await client.create_project(title="t")
 
-    capture.assert_awaited_once_with(caught.value, phase="project.create")
+    capture.assert_awaited_once_with(caught.value, phase="project.create", page=client._page)
 
 
 @pytest.mark.parametrize("phase", ["create", "rename"])
@@ -323,6 +323,8 @@ async def test_migrated_create_closed_after_write_is_not_a_safe_retry(
     monkeypatch.setattr(migrated_composer, "_click_create", click)
     monkeypatch.setattr(migrated_composer.MigratedComposer, "_dismiss_dialog", AsyncMock())
     monkeypatch.setattr(migrated_composer, "_wait_anchor", AsyncMock())
+    monkeypatch.setattr(migrated_composer, "_dismiss_consent_dialog", AsyncMock())
+    monkeypatch.setattr(migrated_composer, "select_projects_tab", AsyncMock())
     monkeypatch.setattr(
         migrated_composer, "rename_project", AsyncMock(side_effect=browser_close_error)
     )

@@ -28,6 +28,7 @@ def test_models_json_lists_image_and_video() -> None:
     # Caps must agree with the i2i ref-cap feature.
     assert by_img["IMAGEN_3_5"]["ref_cap"] == 3
     assert by_img["NARWHAL"]["ref_cap"] == 10
+    assert by_img["BELUGA_THINKING_MED"]["ref_cap"] == 14
     assert by_img["NARWHAL"]["default"] is True
 
     by_vid = {m["name"]: m for m in data["video"]["models"]}
@@ -52,6 +53,21 @@ def test_catalog_video_entries_carry_retires_on() -> None:
         assert {"name", "aliases", "ref_cap", "max_duration", "durations", "retires_on"} <= set(
             entry
         )
+
+
+def test_catalog_image_entries_carry_retires_on() -> None:
+    """#2048: image entries carry the same three retirement keys as video ones."""
+    by_name = {m["name"]: m for m in build_catalog()["image"]["models"]}
+    assert by_name["GEM_PIX_2"]["retires_on"] == "2026-12-22"
+    assert by_name["NARWHAL"]["retires_on"] is None
+    for entry in by_name.values():
+        assert entry["retires_on_source"] == "static"
+        assert entry["retires_on_observed_at"] is None
+
+
+def test_the_image_table_and_show_say_retires_on() -> None:
+    assert "2026-12-22" in _invoke("list").output
+    assert "2026-12-22" in _invoke("show", "nano-pro").output
 
 
 def test_models_table_renders_without_json() -> None:
@@ -113,6 +129,19 @@ def test_catalog_video_aspects_are_all_gen_command_accepted() -> None:
     )
 
 
+def test_catalog_image_aspects_match_cli_choices_with_all_14_ratios() -> None:
+    from gflow_cli.image_batch import ALLOWED_ASPECT_RATIOS
+    from gflow_cli.mcp.tools import gflow_list_models
+
+    catalog = build_catalog()
+    ratios = [a["ratio"] for a in catalog["image"]["aspects"]]
+    assert ratios == list(ALLOWED_ASPECT_RATIOS)
+    assert len(ratios) == 14
+    assert {"4:5", "5:4", "21:9", "3:2", "2:3", "8:1", "1:8", "4:1", "1:4"} <= set(ratios)
+    mcp_ratios = [a["ratio"] for a in asyncio.run(gflow_list_models())["image"]["aspects"]]
+    assert mcp_ratios == ratios
+
+
 def test_image_models_carry_flow_product_label() -> None:
     """#1038: the catalog names each image model the way Flow's menu does."""
     by_img = {m["name"]: m for m in build_catalog()["image"]["models"]}
@@ -120,6 +149,7 @@ def test_image_models_carry_flow_product_label() -> None:
     assert by_img["NARWHAL"]["label"] == "Nano Banana 2.1 (labs last showed Nano Banana 2)"
     assert by_img["GEM_PIX_2"]["label"] == "Nano Banana Pro"
     assert by_img["HARBOR_SEAL"]["label"] == "Nano Banana 2 Lite"
+    assert by_img["BELUGA_THINKING_MED"]["label"] == "Nano Banana 3"
     # Imagen 4 left Flow's menu (2026-08-26); never present it as a live name.
     assert by_img["IMAGEN_3_5"]["label"] == "Imagen 4 (not in Flow's menu)"
 
@@ -140,6 +170,15 @@ def test_nano_2_1_spellings_select_the_nano2_tier() -> None:
     for alias in ("nano21", "nano2.1", "nano-2.1"):
         assert alias in ALLOWED_MODELS
         assert Model.from_cli(alias) is Model.NARWHAL
+
+
+def test_nano3_spellings_select_nano_banana_3_tier() -> None:
+    from gflow_cli.api.image import Model
+    from gflow_cli.image_batch import ALLOWED_MODELS
+
+    for alias in ("nano3", "nano-3"):
+        assert alias in ALLOWED_MODELS
+        assert Model.from_cli(alias) is Model.BELUGA_THINKING_MED
 
 
 # --- #1196: `models list` / `models show <id>` --------------------------------
@@ -345,6 +384,9 @@ def test_models_list_and_show_prefer_live_catalog_and_record_provenance(
             entry[6] = [2026, 12, 19]
         elif entry[3] == "veo_3_1_quality":
             entry[6] = None
+        elif entry[3] == "nano_banana_pro":
+            entry += [None] * (7 - len(entry))
+            entry[6] = [2026, 12, 30]
         moved.append(entry)
 
     pdir = get_settings().profile_subdir("denon")
@@ -375,6 +417,8 @@ def test_models_list_and_show_prefer_live_catalog_and_record_provenance(
     assert by_vid["veo_3_1_fast"]["retires_on_observed_at"] == "2026-12-03T21:30:00Z"
     assert by_vid["veo_3_1_quality"]["retires_on"] is None
     assert by_vid["omni_flash"]["retires_on"] == "2026-12-07"
+    pro = {m["name"]: m for m in data["image"]["models"]}["GEM_PIX_2"]
+    assert (pro["retires_on"], pro["retires_on_source"]) == ("2026-12-30", "live")
     assert seen == [pdir]
 
     # `show --json` matches `list --json` and reuses the fresh snapshot (no second wire call).
@@ -420,3 +464,33 @@ def test_show_validates_the_id_before_any_catalog_read(monkeypatch: pytest.Monke
 def test_models_table_shows_retirement_provenance() -> None:
     out = _invoke("list").output
     assert "retirement dates: static" in out
+
+
+_IMAGE_PROVIDERS = {
+    "IMAGEN_3_5": ["flow"],
+    "NARWHAL": ["flow", "gemini"],
+    "BELUGA_THINKING_MED": ["flow", "gemini"],
+    "GEM_PIX_2": ["flow", "gemini"],
+    "HARBOR_SEAL": ["flow", "gemini"],
+}
+
+
+def test_image_models_name_the_providers_that_serve_them() -> None:
+    from gflow_cli.mcp.tools import gflow_list_models
+
+    for catalog in (build_catalog(), asyncio.run(gflow_list_models())):
+        providers = {m["name"]: m["providers"] for m in catalog["image"]["models"]}
+        assert providers == _IMAGE_PROVIDERS
+
+
+def test_models_table_and_show_name_the_gemini_provider() -> None:
+    from gflow_cli.cli import main
+
+    listed = CliRunner().invoke(main, ["models", "list"], env={"COLUMNS": "80"})
+    shown = CliRunner().invoke(main, ["models", "show", "nano2"], env={"COLUMNS": "200"})
+
+    assert listed.exit_code == 0 and shown.exit_code == 0, listed.output + shown.output
+    text = " ".join(listed.output.split())
+    assert "also through --provider gemini: NARWHAL, GEM_PIX_2" in text
+    assert "retirement dates are Flow's" in text
+    assert "providers" in shown.output and "flow, gemini" in shown.output

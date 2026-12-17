@@ -45,8 +45,9 @@ log = structlog.get_logger(__name__)
 
 # The model name an ogiZ0b body carries on flow.google.com. BELUGA is what the page sends
 # for "Nano Banana 2.1", which replaced NARWHAL in Flow's catalogue (#958); HARBOR_SEAL and
-# GEM_PIX_2 were generated live on direct ogiZ0b (#1549). Every other model routes to the UI
-# transport until its wire name is measured. One table, shared with the route predicate.
+# GEM_PIX_2 (#1549) and BELUGA_THINKING_MED (#1922) were generated live on direct ogiZ0b.
+# Every other model routes to the UI transport until its wire name is measured. One table,
+# shared with the route predicate.
 _WIRE_MODEL: dict[Model, str] = IMAGE_WIRE_MODELS
 
 _CHARACTER_READ_S = 15.0  # a bare @Name's project read; past it, the UI picker decides
@@ -250,13 +251,14 @@ def _reference_missing(
     ended: DirectAttemptEnded, request: GenerateImageRequest, project: tuple[Path, str]
 ) -> ReferenceNotFoundError | None:
     """Flow answered an image submit that names references with NOT_FOUND, in a project its
-    own read found: an id is unknown to the account and nothing was generated (#933,
-    measured: the project gained no image). With the project unconfirmed the NOT_FOUND may
-    be the project's (Flow's frame names no id), so any other outcome stays as it was."""
+    own read found or creation seeded (#1864, #1931): an id is unknown to the account and
+    nothing was generated (#933, measured: the project gained no image). With the project
+    unconfirmed the NOT_FOUND may be the project's (Flow's frame names no id), so any other
+    outcome stays as it was."""
     outcome = ended.outcome
     if not request.refs or not isinstance(outcome, Indeterminate) or outcome.code != _NOT_FOUND:
         return None
-    if project not in _session._found_projects:
+    if not _session.is_found_project(*project):
         return None
     names = ", ".join(ref.name for ref in request.refs)
     # Flow's frame names no id, so with several the unknown one cannot be told apart.

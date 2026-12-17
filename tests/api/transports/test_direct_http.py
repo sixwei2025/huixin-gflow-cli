@@ -63,7 +63,10 @@ def test_direct_can_serve_plain_t2i() -> None:
 
 @pytest.mark.parametrize("aspect", list(Aspect))
 def test_direct_can_serve_every_measured_aspect(aspect: Aspect) -> None:
-    assert direct_can_serve(GenerateImageRequest(prompt="x", aspect=aspect)) is True
+    from gflow_cli.api.transports.frame_builder import _ASPECT_WIRE  # pyright: ignore[reportPrivateUsage]
+
+    expected = aspect in _ASPECT_WIRE
+    assert direct_can_serve(GenerateImageRequest(prompt="x", aspect=aspect)) is expected
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4])
@@ -87,7 +90,7 @@ def test_direct_can_serve_excluded_shapes(kwargs: dict[str, object]) -> None:
     assert direct_can_serve(req) is False
 
 
-@pytest.mark.parametrize("model", [Model.HARBOR_SEAL, Model.GEM_PIX_2])
+@pytest.mark.parametrize("model", [Model.HARBOR_SEAL, Model.GEM_PIX_2, Model.BELUGA_THINKING_MED])
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -124,6 +127,81 @@ def test_ogiz0b_reply_images_success() -> None:
     assert img.dimensions == (1376, 768)
     assert img.display_name == "Blue cup"
     assert img.fife_url == URL
+
+
+def test_ogiz0b_reply_images_ask_for_the_full_size_image() -> None:
+    """#2086: the bare ``/asb/`` token serves a 512 px preview; ``=s0`` serves the original."""
+    bare = f"https://lh3.googleusercontent.com/asb/{MEDIA}_token"
+    payload = image_payload()
+    payload[0][0][0][6][0][13] = bare  # type: ignore[index]
+    frame_json = json.dumps(
+        [["wrb.fr", "ogiZ0b", json.dumps(payload), None, None, None, "generic"]]
+    )
+    images = ogiz0b_reply_images(f")]}}'\n{frame_json}", GenerateImageRequest(prompt="a blue cup"))
+    assert [img.fife_url for img in images] == [f"{bare}=s0"]
+
+
+def _ogiz0b_text_with_url(image_url: str) -> str:
+    payload = image_payload()
+    payload[0][0][0][6][0][13] = image_url  # type: ignore[index]
+    frame_json = json.dumps(
+        [["wrb.fr", "ogiZ0b", json.dumps(payload), None, None, None, "generic"]]
+    )
+    return f")]}}'\n{frame_json}"
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url"),
+    [
+        (
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=s0",
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=s0",
+        ),
+        (
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=s512-rw",
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=s0",
+        ),
+        (
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=w512-h512",
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token=s0",
+        ),
+        (
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token?Expires=1",
+            f"https://lh3.googleusercontent.com/asb/{MEDIA}_token?Expires=1",
+        ),
+        (URL, URL),
+    ],
+    ids=["already-s0", "preview-s512-rw", "preview-w512-h512", "asb-with-query", "signed-cdn"],
+)
+def test_ogiz0b_reply_images_full_size_normalization_is_idempotent(
+    raw_url: str, expected_url: str
+) -> None:
+    """#2086: existing ``=s0`` or size params are never doubled; query URLs stay untouched."""
+    req = GenerateImageRequest(prompt="a blue cup")
+    first = ogiz0b_reply_images(_ogiz0b_text_with_url(raw_url), req)
+    assert [img.fife_url for img in first] == [expected_url]
+    # Re-parsing an already-normalised URL must yield the exact same URL.
+    second = ogiz0b_reply_images(_ogiz0b_text_with_url(first[0].fife_url), req)
+    assert [img.fife_url for img in second] == [expected_url]
+
+
+def test_ogiz0b_reply_images_preserves_download_host_validation() -> None:
+    """#2086: normalising ``/asb/`` URLs keeps Google host validation intact."""
+    from gflow_cli.api._flow_generation import (  # pyright: ignore[reportPrivateUsage]
+        _validate_fife_url,
+    )
+
+    req = GenerateImageRequest(prompt="a blue cup")
+    good = ogiz0b_reply_images(
+        _ogiz0b_text_with_url(f"https://lh3.googleusercontent.com/asb/{MEDIA}_token"), req
+    )
+    _validate_fife_url(good[0].fife_url)
+
+    untrusted = ogiz0b_reply_images(
+        _ogiz0b_text_with_url(f"https://evil.example/asb/{MEDIA}_token"), req
+    )
+    with pytest.raises(ValueError, match="unexpected host"):
+        _validate_fife_url(untrusted[0].fife_url)
 
 
 def test_ogiz0b_reply_images_no_frame() -> None:
@@ -223,6 +301,29 @@ async def test_direct_http_happy_path(
     assert transport.last_image_route == "migrated"
     assert not ui_called
     assert post_count == 1
+
+
+@pytest.mark.asyncio
+async def test_direct_http_submit_normalises_bare_asb_url_to_full_size(
+    transport: DirectHttpTransport, mock_mint_and_body: None
+) -> None:
+    """#2086: direct submit normalises a bare ``/asb/`` reply URL to ``=s0``."""
+    bare = f"https://lh3.googleusercontent.com/asb/{MEDIA}_token"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200, text='<html>"SNlM0e":"at-x","FdrFJe":"sid","cfb2h":"boq_x"</html>'
+            )
+        if request.method == "POST":
+            return httpx.Response(200, text=_ogiz0b_text_with_url(bare))
+        return httpx.Response(404)
+
+    transport._http_transport = httpx.MockTransport(handler)
+    images = await transport.generate_images(
+        project_id="proj-123", request=GenerateImageRequest(prompt="a blue cup")
+    )
+    assert [img.fife_url for img in images] == [f"{bare}=s0"]
 
 
 @pytest.mark.asyncio
@@ -851,6 +952,8 @@ async def test_direct_http_setup_stores_profile_dir(tmp_path: Path) -> None:
         # Measured live on direct ogiZ0b, 2026-11-27 (#1549).
         (Model.HARBOR_SEAL, "HARBOR_SEAL"),
         (Model.GEM_PIX_2, "GEM_PIX_2"),
+        # Measured live on direct ogiZ0b, 2026-12-09 (#1922).
+        (Model.BELUGA_THINKING_MED, "BELUGA_THINKING_MED"),
     ],
 )
 async def test_direct_http_sends_the_migrated_wire_model(
@@ -876,7 +979,7 @@ async def test_direct_http_sends_the_migrated_wire_model(
     assert builder.call_args.kwargs["model"] == wire
 
 
-_MEASURED_MODELS = (Model.NARWHAL, Model.HARBOR_SEAL, Model.GEM_PIX_2)
+_MEASURED_MODELS = (Model.NARWHAL, Model.HARBOR_SEAL, Model.GEM_PIX_2, Model.BELUGA_THINKING_MED)
 
 
 @pytest.mark.parametrize("model", _MEASURED_MODELS)

@@ -70,7 +70,7 @@ def recording_tool(
 ) -> _RecordingTool:
     set_image_tool({})  # clears GFLOW_MCP_NO_SPEND the same way
     fake = _RecordingTool({"status": "completed", "files": png_files[:1]})
-    monkeypatch.setattr("gflow_cli.mcp.tools.gflow_generate_image", fake)
+    monkeypatch.setattr("gflow_cli.mcp.image_tools.gflow_generate_image", fake)
     return fake
 
 
@@ -134,6 +134,18 @@ def test_absent_or_auto_size_follows_the_first_image(
     assert fake_tool.calls[0]["aspect"] == aspect
 
 
+def test_edit_maps_four_five_input_and_explicit_size(
+    client: TestClient, fake_tool: FakeTool
+) -> None:
+    resp_auto = _edit(client, [("image", ("in.png", _png(108, 135), "image/png"))])
+    resp_explicit = _edit(
+        client, [("image", ("in.png", _png(64, 64), "image/png"))], size="1080x1350"
+    )
+    assert resp_auto.status_code == 200, resp_auto.text
+    assert resp_explicit.status_code == 200, resp_explicit.text
+    assert [c["aspect"] for c in fake_tool.calls] == ["3:4", "3:4"]
+
+
 def test_form_strings_for_n_and_stream_are_read_as_their_types(
     client: TestClient, fake_tool: FakeTool
 ) -> None:
@@ -174,14 +186,27 @@ def test_missing_image_is_400(client: TestClient, fake_tool: FakeTool) -> None:
     assert fake_tool.calls == []
 
 
-def test_more_images_than_the_model_takes_is_400(client: TestClient, fake_tool: FakeTool) -> None:
-    files = [("image[]", (f"{i}.png", _png(8, 8), "image/png")) for i in range(4)]
+@pytest.mark.parametrize(("model", "count"), [("nano2-lite", 4), ("nano3", 15)])
+def test_more_images_than_the_model_takes_is_400(
+    client: TestClient, fake_tool: FakeTool, model: str, count: int
+) -> None:
+    files = [("image[]", (f"{i}.png", _png(8, 8), "image/png")) for i in range(count)]
 
-    resp = _edit(client, files, model="nano2-lite")  # takes at most 3 references
+    resp = _edit(client, files, model=model)  # takes at most 3 (nano2-lite) / 14 (nano3)
 
     assert resp.status_code == 400, resp.text
     assert resp.json()["error"]["param"] == "image"
     assert fake_tool.calls == []
+
+
+def test_nano3_accepts_fourteen_images(client: TestClient, fake_tool: FakeTool) -> None:
+    files = [("image[]", (f"{i}.png", _png(8, 8), "image/png")) for i in range(14)]
+
+    resp = _edit(client, files, model="nano3")
+
+    assert resp.status_code == 200, resp.text
+    assert len(fake_tool.calls) == 1
+    assert len(fake_tool.calls[0]["reference_images"]) == 14
 
 
 def test_file_that_is_not_an_image_is_400(client: TestClient, fake_tool: FakeTool) -> None:
@@ -331,3 +356,21 @@ def test_auto_size_with_unreadable_dimensions_still_generates(
     assert resp.status_code == 200, resp.text
     assert len(fake_tool.calls[0]["reference_images"]) == 1
     assert fake_tool.calls[0]["aspect"] == "1:1"  # size stays "auto", which maps to square
+
+
+def test_edit_forwards_retiring_model_warning_and_omits_when_absent(
+    client: TestClient, set_image_tool: SetTool, png_files: list[str]
+) -> None:
+    files = [("image", ("in.png", _png(8, 8), "image/png"))]
+
+    set_image_tool({"status": "completed", "files": png_files[:1]})
+    plain = _edit(client, files)
+    assert plain.status_code == 200, plain.text
+    assert set(plain.json()) == {"created", "data"}
+
+    warning = {"type": "model_retiring", "model": "GEM_PIX_2", "retires_on": "2026-12-22"}
+    set_image_tool({"status": "completed", "files": png_files[:1], "warnings": [warning]})
+    warned = _edit(client, files, model="nano-pro")
+    assert warned.status_code == 200, warned.text
+    assert set(warned.json()) == {"created", "data", "warnings"}
+    assert warned.json()["warnings"] == [warning]

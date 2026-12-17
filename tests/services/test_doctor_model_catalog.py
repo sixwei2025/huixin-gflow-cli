@@ -63,7 +63,7 @@ def test_a_catalog_that_matches_passes(read: _Read) -> None:
     [finding] = doctor.check_model_catalog(_on())  # type: ignore[arg-type]
 
     assert (finding.check, finding.severity) == (_CHECK, "pass")
-    assert finding.summary.startswith("15 families, all mapped")
+    assert finding.summary.startswith("16 families, all mapped")
     assert read.seen == [get_settings().profile_subdir("denon")]
 
 
@@ -310,4 +310,5 @@ def test_successful_catalog_check_updates_local_snapshot(read: _Read) -> None:
     snap = svc.load_snapshot(pdir)
     assert snap is not None
     # Only the families whose date slot is present and readable are kept.
-    assert {f.key for f in snap.families} == {"abra", "veo_3_1_fast", "veo_3_1_quality"}
+    dated = {"abra", "veo_3_1_fast", "veo_3_1_quality", "nano_banana_pro"}
+    assert {f.key for f in snap.families} == dated

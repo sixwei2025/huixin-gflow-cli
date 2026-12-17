@@ -34,7 +34,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import structlog
 from playwright.async_api import (
@@ -42,10 +42,10 @@ from playwright.async_api import (
     Page,
 )
 from playwright.async_api import (
-    TimeoutError as PlaywrightTimeoutError,
+    TimeoutError as PlaywrightTimeoutError,  # noqa: F401 # pyright: ignore[reportUnusedImport]
 )
 
-from gflow_cli.api._engine import retryable_engine_errors
+from gflow_cli.api._engine import engine_timeout_errors, retryable_engine_errors
 from gflow_cli.api._flow_session import _is_target_closed  # pyright: ignore[reportPrivateUsage]
 from gflow_cli.api.dto import (
     CreditsInfo,
@@ -55,7 +55,7 @@ from gflow_cli.api.dto import (
 from gflow_cli.api.image import (
     Model as ImageModel,  # noqa: F401 # pyright: ignore[reportUnusedImport]
 )
-from gflow_cli.api.submit_policy import mark_possibly_billed
+from gflow_cli.api.submit_policy import mark_possibly_billed, overruled_by_stray_submit
 from gflow_cli.api.transports import _mc_media, migrated_existing_frames
 from gflow_cli.api.transports._common import (
     extract_project_id,
@@ -216,6 +216,12 @@ from gflow_cli.api.transports._mc_common import (
     PROJECT_TITLE_INPUT as PROJECT_TITLE_INPUT,
 )
 from gflow_cli.api.transports._mc_common import (
+    PROJECTS_HOME_READY as PROJECTS_HOME_READY,
+)
+from gflow_cli.api.transports._mc_common import (
+    PROJECTS_TAB as PROJECTS_TAB,
+)
+from gflow_cli.api.transports._mc_common import (
     PROMO_DIALOG_CLOSE as PROMO_DIALOG_CLOSE,
 )
 from gflow_cli.api.transports._mc_common import (
@@ -328,8 +334,12 @@ from gflow_cli.api.transports._mc_common import (
     rpc_reply as rpc_reply,
 )
 from gflow_cli.api.transports._mc_common import (
+    select_projects_tab as select_projects_tab,
+)
+from gflow_cli.api.transports._mc_common import (
     url_rpcid as url_rpcid,
 )
+from gflow_cli.api.transports._mc_page_guards import goto_migrated
 from gflow_cli.api.transports._mc_submit_observe import SubmitObserveMixin
 from gflow_cli.api.transports.batchexecute import GenerationRecord
 from gflow_cli.api.video import (
@@ -341,11 +351,15 @@ from gflow_cli.api.video import (
     VideoStatus,
 )
 from gflow_cli.errors import (
+    AuthExpiredError,
     BrowserSessionClosedError,
     ConfigurationError,
+    FlowAccessUnavailableError,
+    FlowAccountChooserError,
     FlowAppError,
     FlowHostMigratedError,
     GFlowError,
+    NetworkError,
     ReferenceNotFoundError,
     RpcResponseUnavailableError,
     TransportTimeoutError,
@@ -471,6 +485,7 @@ async def _submit_video_with_evidence(
     expect_end_media_id: str | None,
     reference_ids: tuple[str, ...],
     entity_ids: tuple[str, ...],
+    before_click: Callable[[], None] | None = None,
 ) -> GenerationRecord:
     started_ids: list[str] = []
 
@@ -502,6 +517,7 @@ async def _submit_video_with_evidence(
             adopt_prompt=(
                 request.prompt if request.mode is Mode.T2V and request.count == 1 else None
             ),
+            before_click=before_click,
         )
     except Exception as exc:
         attach_submit_evidence(exc, quoted_credits=quoted_credits, started_ids=started_ids)
@@ -613,19 +629,22 @@ async def run_video(
                     ),
                 )
         quoted_credits = await _refresh_credit_quote(page, request.max_credits, quoted_credits)
-    record = await _submit_video_with_evidence(
-        composer,
-        page,
-        request,
-        poll_timeout_s=poll_timeout_s,
-        project_id=pid,
-        on_started=on_started,
-        quoted_credits=quoted_credits,
-        expect_media_id=media_id,
-        expect_end_media_id=end_media_id,
-        reference_ids=reference_ids,
-        entity_ids=entity_ids,
-    )
+    # Listening again up to the click: a late stray can leave while the gates are proven.
+    with watch, overruled_by_stray_submit(watch.seen):
+        record = await _submit_video_with_evidence(
+            composer,
+            page,
+            request,
+            poll_timeout_s=poll_timeout_s,
+            project_id=pid,
+            on_started=on_started,
+            quoted_credits=quoted_credits,
+            expect_media_id=media_id,
+            expect_end_media_id=end_media_id,
+            reference_ids=reference_ids,
+            entity_ids=entity_ids,
+            before_click=watch.close,
+        )
     return await finish_video_result(
         composer,
         page,
@@ -703,8 +722,10 @@ async def run_images(
         )
 
     # $0 and before the page only when NEITHER composer takes it: the agent-only one has
-    # its own limits (#799) — its Agent-settings pane offers 3:4, the classic pane does not.
-    needs_classic = agent.unported_image(request) is not None
+    # its own limits (#799) and only exposes the 5 legacy image aspect radios (#1967).
+    needs_classic = (
+        agent.unported_image(request) is not None or request.aspect not in IMAGE_ASPECT_LIGATURE
+    )
     if unported is not None and needs_classic:
         raise refuse()
     pid = project_id or extract_project_id(page.url)
@@ -758,22 +779,128 @@ async def run_images(
         )
     # The submit guard holds the body to EXACTLY these references: a lost character, or
     # any reference that is not on this list, aborts the run before Flow generates it.
-    return await composer.submit_images_and_observe(
-        page,
-        request,
-        reference_ids=reference_ids,
-        entity_ids=tuple(e for e in entity_ids if e),
-    )
+    with watch, overruled_by_stray_submit(watch.seen):
+        return await composer.submit_images_and_observe(
+            page,
+            request,
+            reference_ids=reference_ids,
+            entity_ids=tuple(e for e in entity_ids if e),
+            before_click=watch.close,
+        )
 
+
+#: Flow's first-run consent dialog, anchored structurally (AGENTS.md forbids text labels in
+#: transport selectors). The root is the dialog component itself; the forward control is the
+#: one PRIMARY button in the actions row - never the first button, which is "Sign out" on the
+#: marketing step - and a step that has to be read to the end exposes Flow's scroll sentinel.
+CONSENT_DIALOG = "app-onboarding-dialog"
+CONSENT_FORWARD = "app-onboarding-dialog mat-dialog-actions button.flow-button-primary"
+CONSENT_SCROLL_END = "app-onboarding-dialog mat-dialog-content .scroll-end-target:visible"
+#: A control that can actually be pressed now: enabled (Angular marks disabled state with
+#: ``.mat-mdc-button-disabled``, no native ``disabled``) and on screen (a previous step's
+#: button can remain in the DOM hidden).
+CONSENT_FORWARD_READY = f"{CONSENT_FORWARD}:not(.mat-mdc-button-disabled):visible"
+#: The measured dialog has two steps; a third that does not advance ends the loop.
+CONSENT_MAX_STEPS = 3
+CONSENT_STEP_TIMEOUT_MS = 5_000
+CONSENT_BUDGET_S = 20.0
+#: How long to wait for a step's control to become pressable after scrolling (5 s at 200 ms).
+CONSENT_READY_POLLS = 25
+CONSENT_READY_POLL_MS = 200
 
 #: How long a timed-out Create click waits for a late ``jHPbke`` before calling it unsent.
 CREATE_LATE_REQUEST_GRACE_S = 1.0
+_CREATE_PROJECT_AT = "migrated.create_project"
 _CREATE_RECOVERY_HINT = (
     "Create was attempted, so Flow may have made this project. Open https://flow.google.com/ "
     "and look for the newest project (it may still carry Flow's default name) before "
     "re-running, since a re-run can create a duplicate. If it is there, pass its id with "
     "--project <id>."
 )
+
+
+async def _is_pressed_consent_control(control: Any, pressed: list[Any]) -> bool:
+    for earlier in pressed:
+        if await earlier.evaluate("(el, other) => el === other", control):
+            return True
+    return False
+
+
+async def _next_consent_control(page: Page, pressed: list[Any]) -> Any | None:
+    """Scroll the current consent stage if needed and return its unique, unpressed control."""
+    dialog = page.locator(CONSENT_DIALOG)
+    end_target = page.locator(CONSENT_SCROLL_END)
+    ready = page.locator(CONSENT_FORWARD_READY)
+    repeated = False
+    for attempt in range(CONSENT_READY_POLLS):
+        if attempt:
+            await page.wait_for_timeout(CONSENT_READY_POLL_MS)
+        if await dialog.count() != 1:
+            return None
+        # Snapshot matching handles atomically so a dialog closing mid-step never waits 5 s
+        # in element_handle(), and a transient overlap or outgoing button keeps polling.
+        handles = await ready.element_handles()
+        if not handles and await end_target.count():
+            # Reading the notice to its end is what enables the control; there is
+            # no scrollbar, only a cue overlay, so nothing else reveals the gate.
+            try:
+                await end_target.first.scroll_into_view_if_needed(timeout=CONSENT_STEP_TIMEOUT_MS)
+            except engine_timeout_errors():
+                # The target detaches when the dialog closes mid-scroll: poll again, and
+                # the dialog count decides. A dialog that stays stuck ends with the budget.
+                continue
+            handles = await ready.element_handles()
+        if len(handles) != 1:
+            repeated = False
+            continue
+        if await _is_pressed_consent_control(handles[0], pressed):
+            repeated = True
+            continue
+        return handles[0]
+    if repeated:
+        log.info("migrated.consent_stage_repeated")
+    return None
+
+
+async def _dismiss_consent_dialog(page: Page) -> None:
+    """Acknowledge Flow's first-run consent dialog if it covers the projects page.
+
+    Measured 2026-12-12 (Helium 158): the dialog (`app-onboarding-dialog`) first shows a
+    marketing step whose forward control is enabled, then a privacy step (`flow-privacy-
+    policy-v1`) whose Continue carries `.mat-mdc-button-disabled` until the notice is
+    scrolled to its `.scroll-end-target`. Left up, its backdrop intercepts the New project
+    click and ``create_project`` reports UiSelectorDriftError with no create request sent.
+
+    Structural only: the root is the dialog component and the control is the sole primary
+    button of its actions row, so no label is matched and the marketing step's "Sign out"
+    (a transparent button) can never be the target. The scroll sentinel is scrolled, never
+    clicked; nothing else on the page is touched, and gflow never changes the two optional
+    opt-in checkboxes.
+
+    Bounded: the whole probe is capped at ``CONSENT_BUDGET_S``. It stops cleanly on
+    ambiguity (more than one pressable control), on a button that stays disabled, or on a
+    stage whose control repeats — leaving the create path to report selector drift. Engine
+    errors and timeouts propagate to ``create_project`` so they surface typed (#2099).
+    Cancellation propagates (``asyncio.timeout`` re-raises only its own expiry; a cancelled
+    caller keeps its CancelledError).
+    """
+    dialog = page.locator(CONSENT_DIALOG)
+    #: Controls already pressed, as element handles. The same node being pressable again
+    #: means the dialog did not advance (a transient disable, a re-render), and pressing it
+    #: once more would be a retry of an action whose outcome is unknown.
+    pressed: list[Any] = []
+    async with asyncio.timeout(CONSENT_BUDGET_S):
+        for _step in range(CONSENT_MAX_STEPS):
+            if await dialog.count() != 1:
+                break
+            control = await _next_consent_control(page, pressed)
+            if control is None:
+                break
+            pressed.append(control)
+            await control.click(timeout=CONSENT_STEP_TIMEOUT_MS)
+        dismissed = bool(pressed) and await dialog.count() == 0
+    if dismissed:
+        log.info("migrated.consent_dismissed")
 
 
 async def _click_create(page: Page, button: Locator) -> None:
@@ -786,7 +913,7 @@ async def _click_create_once(page: Page, button: Locator) -> None:
     with SubmitWatch(page, frozenset({CREATE_PROJECT_RPC})) as sent:
         try:
             await button.click(timeout=15_000)
-        except PlaywrightTimeoutError as e:
+        except engine_timeout_errors() as e:
             if not sent.seen():
                 # The page's handler can send the create just after Playwright gave up.
                 await asyncio.sleep(CREATE_LATE_REQUEST_GRACE_S)
@@ -797,6 +924,8 @@ async def _click_create_once(page: Page, button: Locator) -> None:
                 covered = f"; it is covered by {state['occluder']}" if state.get("occluder") else ""
             except Exception:  # noqa: BLE001 - a diagnostic never replaces the failure
                 covered = ""
+            if sent.seen():
+                return  # Create dispatched during the postmortem diagnostic.
             raise UiSelectorDriftError(
                 detail=redact_sensitive_text(
                     f"migrated host: the new-project button ({NEW_PROJECT_BUTTON}) was "
@@ -843,29 +972,61 @@ async def _recover_created_project(
 
 
 async def _open_projects_page(page: Page) -> None:
-    """Load the projects page; a load that times out is a typed, retryable timeout (#1892).
+    """Load the projects page; navigation failures are typed and retryable (#1892, #1928).
 
     Only the navigation: the new-project anchor wait reports its own miss. A known landing
     (sign-in, no Flow access) is named first, so it never reads as a slow page to retry."""
+    await goto_migrated(
+        page,
+        MIGRATED_ROOT_URL,
+        at=_CREATE_PROJECT_AT,
+        page_label="flow.google.com's projects page",
+        no_write_note="Create was not clicked, so no project was created.",
+    )
+
+
+async def _raise_pre_create_engine_error(page: Page, exc: BaseException) -> NoReturn:
+    """Translate a pre-Create browser-engine failure into a typed, uncharged error (#2014).
+
+    Create has not been clicked, so every error raised here (session close, known landing,
+    timeout, or network error) marks ``pre_submit_navigation = True`` to keep a later
+    video-chain link's billed partials intact (#1928). Anchor-wait ``UiSelectorDriftError``
+    exits before this handler and is not marked."""
     try:
-        await page.goto(MIGRATED_ROOT_URL, wait_until="domcontentloaded", timeout=45_000)
-    except retryable_engine_errors() as exc:
-        # By name: playwright's and patchright's TimeoutError are distinct classes.
-        if _is_target_closed(exc) or type(exc).__name__ != "TimeoutError":
-            raise
-        await raise_if_known_landing(
-            page, requested=MIGRATED_ROOT_URL, at="migrated.create_project"
-        )
-        raise TransportTimeoutError(
+        if _is_target_closed(exc):
+            raise BrowserSessionClosedError(
+                "The browser closed before Flow's Create was clicked; no project was created.",
+                remediation_hint="Re-run the command.",
+                charged="no",
+                retryable=True,
+            ) from exc
+        await raise_if_known_landing(page, requested=MIGRATED_ROOT_URL, at=_CREATE_PROJECT_AT)
+        if type(exc).__name__ == "TimeoutError":
+            # The navigation and anchor waits type their own timeouts; select_projects_tab's
+            # tab.get_attribute and _dismiss_consent_dialog must not escape bare (#2014).
+            raise TransportTimeoutError(
+                detail=(
+                    f"A browser wait on flow.google.com's projects page timed out before "
+                    f"Create was clicked ({safe_page_url(page.url)}); no project was created."
+                ),
+                route=_CREATE_PROJECT_AT,
+                remediation_hint="Re-run the command; nothing was created or charged.",
+                charged="no",
+                retryable=True,
+            ) from exc
+        raise NetworkError(
             detail=(
-                f"flow.google.com's projects page did not load in time "
-                f"({safe_page_url(page.url)}); Create was not clicked, so no project was created."
+                f"Browser error before Flow's Create was clicked "
+                f"({type(exc).__name__}); no project was created."
             ),
-            route="migrated.create_project",
+            route=_CREATE_PROJECT_AT,
             remediation_hint="Re-run the command; nothing was created or charged.",
             charged="no",
             retryable=True,
         ) from exc
+    except GFlowError as typed:
+        typed.pre_submit_navigation = True
+        raise
 
 
 async def create_project(
@@ -873,7 +1034,7 @@ async def create_project(
 ) -> ProjectInfo:
     """Create a project through flow.google.com's projects page, titled ``title``.
 
-    ``timeout_s`` bounds the create reply; the selector wait stays at ``ANCHOR_TIMEOUT_S``.
+    ``timeout_s`` bounds the create reply; each selector wait stays at ``ANCHOR_TIMEOUT_S``.
     Once Create is clicked, a failure never reads as retryable: a lost or late reply is
     recovered from Flow's navigation to the new project, or is "outcome unknown" (#1037).
     If only the rename was unconfirmed, a verified new project can keep its saved title.
@@ -881,24 +1042,30 @@ async def create_project(
     try:
         await _open_projects_page(page)
         await MigratedComposer._dismiss_dialog(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        anchor_s = min(timeout_s, ANCHOR_TIMEOUT_S)
+        # The home opens on the tab Flow last showed; the grid renders for one of them only.
+        await _wait_anchor(
+            page,
+            PROJECTS_HOME_READY,
+            named="new-project button",
+            requested=MIGRATED_ROOT_URL,
+            at=_CREATE_PROJECT_AT,
+            timeout_s=anchor_s,
+        )
+        # After Angular mounts the home page and before any tab or create click: the consent
+        # backdrop swallows both and the run would report selector drift for a known dialog.
+        await _dismiss_consent_dialog(page)
+        await select_projects_tab(page, timeout_s=anchor_s)
         button = await _wait_anchor(
             page,
             NEW_PROJECT_BUTTON,
             named="new-project button",
             requested=MIGRATED_ROOT_URL,
-            at="migrated.create_project",
-            timeout_s=min(timeout_s, ANCHOR_TIMEOUT_S),
+            at=_CREATE_PROJECT_AT,
+            timeout_s=anchor_s,
         )
-    except retryable_engine_errors() as exc:
-        if _is_target_closed(exc):
-            # Create has not been clicked, so there is no write to reconcile.
-            raise BrowserSessionClosedError(
-                "The browser closed before Flow's Create was clicked; no project was created.",
-                remediation_hint="Re-run the command.",
-                charged="no",
-                retryable=True,
-            ) from exc
-        raise
+    except (TimeoutError, *retryable_engine_errors()) as exc:
+        await _raise_pre_create_engine_error(page, exc)
     before = str(page.url)
     deadline = time.monotonic() + timeout_s
     try:
@@ -932,28 +1099,72 @@ async def create_project(
     names = _as_list_any(reply[1]) if len(reply) > 1 else []
     created: object = names[0] if names else None
     if title and created != title:
+        landing_errors = (
+            FlowAccessUnavailableError,
+            FlowAccountChooserError,
+            ConfigurationError,
+            AuthExpiredError,
+            FlowAppError,
+        )
         try:
             created = await rename_project(
                 page, project_id, title, timeout_s=timeout_s, allow_saved_title=True
             )
-        except retryable_engine_errors() as exc:
+        except (
+            TransportTimeoutError,
+            BrowserSessionClosedError,
+            NetworkError,
+            UiSelectorDriftError,
+            *landing_errors,
+            *retryable_engine_errors(),
+        ) as exc:
             # The project exists: a retry would create a second one, so always reconcile.
-            closed = _is_target_closed(exc)
-            raise RpcResponseUnavailableError(
-                detail=(
-                    "Flow created the project before the browser closed during rename."
-                    if closed
-                    else "Flow created the project, then the browser failed during rename "
-                    f"({type(exc).__name__})."
-                ),
-                route=f"batchexecute:{RENAME_PROJECT_RPC}",
-                remediation_hint=f"Reuse the existing project with --project {project_id}.",
-                charged="no",
-            ) from exc
+            raise _post_create_rename_reconcile(project_id, exc) from exc
     return ProjectInfo(
         project_id=project_id,
         title=str(created or ""),
         title_unconfirmed=bool(title and created != title),
+    )
+
+
+def _post_create_rename_reconcile(
+    project_id: str, exc: BaseException
+) -> RpcResponseUnavailableError:
+    """Wrap a post-Create rename interruption so the confirmed *project_id* is preserved (#1928)."""
+    reuse_hint = f"Reuse the existing project with --project {project_id}."
+    closed = isinstance(exc, BrowserSessionClosedError) or _is_target_closed(exc)
+    if closed:
+        detail = "Flow created the project before the browser closed during rename."
+        hint = reuse_hint
+    elif isinstance(
+        exc,
+        (
+            UiSelectorDriftError,
+            FlowAccessUnavailableError,
+            FlowAccountChooserError,
+            ConfigurationError,
+            AuthExpiredError,
+            FlowAppError,
+        ),
+    ):
+        what = "selector drift" if isinstance(exc, UiSelectorDriftError) else "a landing page"
+        detail = (
+            f"Flow created project {project_id}, then hit {what} during rename "
+            f"({type(exc).__name__}: {exc.detail})."
+        )
+        extra_hint = getattr(exc, "remediation_hint", "")
+        hint = f"{reuse_hint} {extra_hint}".strip() if extra_hint else reuse_hint
+    else:
+        detail = (
+            "Flow created the project, then the browser failed during rename "
+            f"({type(exc).__name__})."
+        )
+        hint = reuse_hint
+    return RpcResponseUnavailableError(
+        detail=detail,
+        route=f"batchexecute:{RENAME_PROJECT_RPC}",
+        remediation_hint=hint,
+        charged="no",
     )
 
 
@@ -1086,7 +1297,7 @@ async def _type_title(page: Page, field: Any, title: str, project_id: str) -> No
             route=f"batchexecute:{RENAME_PROJECT_RPC}",
             charged="no",
         )
-    except PlaywrightTimeoutError as e:
+    except engine_timeout_errors() as e:
         raise UiSelectorDriftError(
             detail=(
                 f"migrated host: the project title input ({PROJECT_TITLE_INPUT}) was "
@@ -1114,7 +1325,13 @@ async def rename_project(
     the readback does not confirm, is a wire-format error."""
     target = MIGRATED_PROJECT_URL.format(project_id=project_id)
     if not is_at(getattr(page, "url", ""), target):
-        await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
+        await goto_migrated(
+            page,
+            target,
+            at="migrated.rename_project",
+            page_label=f"flow.google.com's project page ({project_id})",
+            no_write_note="No rename request was sent.",
+        )
     await MigratedComposer._dismiss_dialog(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
     field = await _wait_anchor(
         page,
@@ -1204,12 +1421,13 @@ async def read_credits(page: Page, *, timeout_s: float = 30.0) -> CreditsInfo:
                     "If it reports no Google session, sign in: `gflow auth login "
                     "--browser chrome --profile <name>`. If it reports you are signed in, "
                     "Google may want the account to confirm its identity, which `gflow auth "
-                    "login` cannot clear: open Chrome by hand on the profile directory "
-                    '(chrome --user-data-dir="<profile dir>" --password-store=basic '
-                    "https://flow.google.com/ on Linux, adding --use-mock-keychain on macOS "
-                    "so Chrome reads gflow's saved sign-in, #222, #1787; Chrome ignores both "
-                    "on Windows), click through, finish Google's \"Confirm it's you\", wait "
-                    "for the app, close Chrome and re-run. See KNOWN_ISSUES."
+                    "login` cannot clear: run `gflow auth open --profile <name>` (or open "
+                    'Chrome by hand: `chrome --user-data-dir="<profile dir>" '
+                    "--password-store=basic https://flow.google.com/` on Linux, adding "
+                    "`--use-mock-keychain` on macOS so Chrome reads gflow's saved sign-in, "
+                    "#222, #1787; Chrome ignores both on Windows), click "
+                    "through, finish Google's \"Confirm it's you\", wait for the app, close "
+                    "Chrome and re-run. See KNOWN_ISSUES."
                 ),
                 retryable=False,
                 charged="no",  # a balance read spends nothing

@@ -301,6 +301,21 @@ def _maybe_rename_first_profile(
     return profiles
 
 
+def _login_profile_name(profile: str | None) -> str:
+    """The profile `auth login` writes to; exits on the name Gemini history is kept under."""
+    from gflow_cli.errors import ConfigurationError, exit_code_for
+    from gflow_cli.services.image_ports import is_reserved_profile_dir
+
+    name = profile or _resolve_or_prompt(default_for_first_run="default")
+    if is_reserved_profile_dir(get_settings().profile_subdir(name)):
+        error = ConfigurationError(
+            detail=f"'{name}' is reserved for Gemini API history. Choose another profile name."
+        )
+        console.print(f"[red]{escape(str(error))}[/red]")
+        sys.exit(exit_code_for(error))
+    return name
+
+
 @spends_credits(False)
 @auth.command("login")
 @click.option(
@@ -325,7 +340,7 @@ def auth_login(profile: str | None, browser: str | None, account: str | None = N
     from gflow_cli.browser_manager import is_chrome_available
     from gflow_cli.errors import GFlowError, exit_code_for
 
-    name = profile or _resolve_or_prompt(default_for_first_run="default")
+    name = _login_profile_name(profile)
     # Resolve browser strategy: CLI > Env > auto
     selected_browser = browser or "auto"
 
@@ -400,6 +415,62 @@ def auth_login(profile: str | None, browser: str | None, account: str | None = N
 
 
 @spends_credits(False)
+@auth.command("open")
+@click.option(
+    "--profile",
+    default=None,
+    help="Profile name. Defaults to the resolved default profile.",
+)
+@click.option(
+    "--browser",
+    default="auto",
+    type=click.Choice(["auto", "chrome", "internal"], case_sensitive=False),
+    help="Browser strategy ('auto' matches the profile's saved strategy).",
+)
+@click.option(
+    "--url",
+    default=None,
+    help=(
+        "Initial https:// URL to open (defaults to Flow's labs URL, "
+        "which redirects to flow.google.com)."
+    ),
+)
+def auth_open(profile: str | None, browser: str, url: str | None) -> None:
+    """Open an existing profile's browser for manual steps without auto-closing."""
+    from gflow_cli.errors import GFlowError, exit_code_for
+
+    name = profile or _resolve_or_exit()
+    try:
+        result = asyncio.run(auth_mod.open_browser(name, browser=browser.lower(), url=url))
+    except KeyboardInterrupt:
+        console.print("\n[dim]Interrupted; profile lock released.[/dim]")
+        sys.exit(130)
+    except GFlowError as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+        if e.remediation_hint:
+            console.print(f"[dim]{escape(e.remediation_hint)}[/dim]")
+        sys.exit(exit_code_for(e))
+    except Exception as e:
+        from gflow_cli.data.redaction import scrub_secrets
+
+        console.print(
+            f"[red]Unexpected error opening browser: {escape(scrub_secrets(str(e)))}[/red]"
+        )
+        sys.exit(1)
+    if result.clean_teardown:
+        console.print(
+            f"[green]Browser closed.[/green] Profile released: {escape(str(result.profile_dir))}"
+        )
+    else:
+        console.print(
+            "[yellow]Browser teardown did not finish cleanly.[/yellow] "
+            "Profile lock released, but a browser process may still hold "
+            f"{escape(str(result.profile_dir))} — close any remaining Chrome window "
+            "using this profile before running gflow again."
+        )
+
+
+@spends_credits(False)
 @auth.command("status")
 @click.option("--profile", default=None)
 def auth_status(profile: str | None) -> None:
@@ -436,13 +507,13 @@ def auth_status(profile: str | None) -> None:
     from gflow_cli.auth import verification
 
     console.print("[dim]Probing Flow session (may take up to ~2 min on a slow network)...[/dim]")
-    from gflow_cli.errors import ProfileLockedError
+    from gflow_cli.errors import ConfigurationError, ProfileLockedError
 
     try:
         status_result = asyncio.run(
             verification.verify_flow_profile(auth_mod.profile_dir(name), source="status")
         )
-    except ProfileLockedError as exc:
+    except (ConfigurationError, ProfileLockedError) as exc:
         # #1400: held by another gflow process or a Chrome window; its own hint says which.
         sys.exit(_handle_gflow_error(exc, cli_command="auth status"))
     if not status_result.authenticated:
@@ -503,12 +574,12 @@ def _render_renew_row(
         console.print(
             f"[dim]{name}: in use by another gflow process or a Chrome window — skipped.[/dim]"
         )
-    elif r["result"] in ("engine_downgrade", "launch_error"):
-        reason = (
-            "profile was written by a newer browser"
-            if r["result"] == "engine_downgrade"
-            else "the browser could not start"
-        )
+    elif r["result"] in ("engine_downgrade", "launch_error", "configuration_error"):
+        reason = {
+            "engine_downgrade": "profile was written by a newer browser",
+            "launch_error": "the browser could not start",
+            "configuration_error": "the browser setting is not usable",
+        }[r["result"]]
         console.print(f"[yellow]{name}: {reason} — skipped.[/yellow]")
         if r["hint"]:
             console.print(f"[dim]{escape(r['hint'])}[/dim]")
@@ -587,6 +658,8 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
     Exits 0 when every renewed profile verifies, 1 otherwise. A profile that
     another gflow process is using is skipped, not failed. A profile a failed
     `gflow auth login --account` marked is not renewed, and the exit is 38.
+    A profile whose browser setting is not usable (for example `CHROME_BINARY`) is reported
+    and the others still renew; the exit is then 11.
     """
     import json
 
@@ -594,7 +667,7 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
 
     from gflow_cli.auth import renew
     from gflow_cli.auth.verification import FlowSessionOutcome
-    from gflow_cli.errors import ProfileEngineDowngradeError, ProfileLockedError
+    from gflow_cli.errors import ConfigurationError, ProfileEngineDowngradeError, ProfileLockedError
 
     def _refuse(message: str, code: int) -> NoReturn:
         if as_json:
@@ -639,6 +712,11 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
             row["result"] = "engine_downgrade"
             row["hint"] = exc.remediation_hint
             continue
+        except ConfigurationError as exc:
+            # Like a launch error: this profile's row, and the other profiles still renew.
+            row["result"] = "configuration_error"
+            row["hint"] = " ".join(p for p in (exc.detail, exc.remediation_hint) if p)
+            continue
         except PlaywrightError as exc:
             # The browser never started: the user's own Chrome holds the profile, or
             # the channel is not installed. One profile's failure must not drop the
@@ -654,7 +732,8 @@ def auth_renew(profile: str | None, renew_all: bool, output_format: str, as_json
 
     failed = any(r["result"] not in (authenticated, "in_use") for r in results)
     mismatched = any(r["result"] == "account_mismatch" for r in results)
-    exit_code = 38 if mismatched else int(failed)
+    misconfigured = any(r["result"] == "configuration_error" for r in results)
+    exit_code = 38 if mismatched else 11 if misconfigured else int(failed)
     _render_renew_results(results, output_format, authenticated, exit_code, console)
 
 

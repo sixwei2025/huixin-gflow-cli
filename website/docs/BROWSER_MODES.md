@@ -17,17 +17,19 @@ All rows below describe the default, `GFLOW_CLI_BROWSER_VISIBILITY=auto`.
 
 ## Headless (direct HTTP, the browser only mints the token)
 
-| Command | Browser mode in v0.112.0 | Why |
+| Command | Browser mode in v0.119.0 | Why |
 |---|---|---|
-| `image t2i` | headless | Text-to-image with `nano2` (any aspect, count 1-4), or `nano2-lite` / `nano-pro` at 9:16, count 1, no reference: the measured image shapes |
+| `image t2i` | headless | Text-to-image with `nano2` (the 5 measured direct aspects: 9:16, 16:9, 1:1, 4:3, 3:4; count 1-4), or `nano2-lite` / `nano-pro` / `nano3` at 9:16, count 1, no reference; no `--thinking-level`: the measured image shapes (the 9 aspect-dropdown ratios route via Flow's headed UI) |
 | `image generate` | headless | Resolves to `t2i` or `i2i`; the same rules apply to the resolved command |
-| `image i2i` | headless | The measured reference shapes ([DIRECT_TRANSPORT](https://github.com/ffroliva/gflow-cli/blob/develop/docs/DIRECT_TRANSPORT.md)): with `nano2`, one image reference (in the project, captioned or not, or from another project; count 1-4) or 2 to 4 distinct captioned ones (9:16, count 1; an in-project one with no local file kept); with `nano2-lite` / `nano-pro`, one image from another project (9:16, count 1); or one saved character passed as `--reference-entity` with its `--reference-entity-name` (count 1-4) |
+| `image i2i` | headless | The measured reference shapes ([DIRECT_TRANSPORT](https://github.com/ffroliva/gflow-cli/blob/develop/docs/DIRECT_TRANSPORT.md)): with `nano2`, one image reference (in the project, captioned or not, or from another project; count 1-4) or 2 to 4 distinct captioned ones (9:16, count 1; an in-project one with no local file kept); with `nano2-lite` / `nano-pro` / `nano3`, one image from another project (9:16, count 1); or one saved character passed as `--reference-entity` with its `--reference-entity-name` (count 1-4); none with `--thinking-level`, and only at the five measured aspects |
 | `run` | per row | Each image row routes on its own shape; a row with a `"ref"` or a character takes the UI path, and a run with any UI row launches headed for the whole run |
 | `video t2v` | headless | `--model omni-1.2-flash --duration 4 --resolution 360p`, 9:16 or 16:9, count 1: the measured text-to-video key. With no `--model`, the key is built from the model selected in the account's Flow settings, and the command goes direct when that selection forms a measured key; an explicit `--duration` or `--resolution` that no measured key carries (for example `--resolution 720p`) takes the headed UI path from the start |
 | `video i2v` | headless | A **local** start frame, 9:16, the default model (Veo 3.1 Lite) or `--model veo-lite`, no `--duration` / `--resolution`: the measured image-to-video key. A JPEG whose EXIF orientation is a quarter turn (a phone photo taken upright) takes the UI path |
 | `video generate` | headless | Resolves to `t2v` / `i2v` / `r2v`; the rules of the resolved command apply |
 | `video upscale` | headless | A clip in the local catalog with a workflow id and a 16:9 or 9:16 aspect, any model or duration ([spike](https://github.com/ffroliva/gflow-cli/blob/develop/docs/superpowers/spikes/2026-12-07-direct-video-upscale-scales.md)), or a clip whose workflow id and aspect Flow's project listing (`Zzl0ze`, read with no browser while `GFLOW_CLI_WIRE_READS` is on) names when the catalog lacks them or names an older workflow (a clip extended since it was catalogued, [#1900](https://github.com/ffroliva/gflow-cli/issues/1900)). `--scale 1080p`, and `--scale 720p` of a clip below 720p, send Flow's export request (`p0UkFb`), which needs the browser's reCAPTCHA token; `--scale 720p` of a 720p clip reads the original and `--scale 270p` reads the GIF (`QZasKb`), with no token. A 1080p or 720p export Flow already holds is downloaded without a new request. `--scale 4k` goes the same way by decision, not measured (no Ultra account; it spends credits, about 50 measured through the menu): with `GFLOW_CLI_MAX_CREDITS` set it keeps the download menu, whose item carries the quote, and so does a clip whose catalogued workflow and aspect the project listing did not confirm (the listing unreadable or naming another version, or the direct read off, [#1900](https://github.com/ffroliva/gflow-cli/issues/1900)), and a 4K request Flow refuses before accepting it falls back to the menu ([#1554](https://github.com/ffroliva/gflow-cli/issues/1554)). A read that fails before any request is sent falls back to the download menu. The reads that need no token run first with no browser at all (see [No browser](#no-browser)) |
 | `image upscale` | headless | `--scale 2k` sends `SPrCad` with a token minted in a headless browser; measured three times on each of two accounts, 0 credits ([#1592](https://github.com/ffroliva/gflow-cli/issues/1592)). One account refuses a headless token for this request, in Flow's page as much as over direct HTTP, and accepts a headed one: under `auto` a refused token is retried once with a headed browser, so on that account a window opens. `--scale 4k` (Ultra) goes direct by decision, not measured; a 4K request Flow refuses before upscaling anything falls back to the download menu |
+| `image layers` | headless | Splits one flat image (local file or Flow media UUID) into full-canvas layers (`b7qELb`) over direct HTTP on `flow.google.com` with a headless `IMAGE_GENERATION` token mint (0 Veo credits, paid Google AI plan required); under a configured proxy or `GFLOW_CLI_TRANSPORT=ui_automation` runs the same RPC from a headless `flow.google.com` page context (auto-creating a missing project without `--project` opens headed) |
+| `image svg` | headless | Generates a layered SVG (`NY6MHc`) with `<g>` groups, `<text>`, and companion RGBA PNGs over direct HTTP on `flow.google.com` with a headless `IMAGE_GENERATION` token mint (0 Veo credits, paid Google AI plan required); under a configured proxy or `GFLOW_CLI_TRANSPORT=ui_automation` runs the same RPC from a headless `flow.google.com` page context (auto-creating a missing project without `--project` opens headed) |
 | `video chain` | per clip | Direct when every clip is a measured shape; a chain with any UI clip launches headed for the whole chain |
 | `serve` | same rules | The MCP tools and the HTTP endpoint route each request exactly as the CLI does; `browser_visibility` is the per-call twin of `--browser-visibility` |
 | `mcp run` | same rules | As `serve` |
@@ -53,10 +55,11 @@ browser has been measured, so `auto` runs them headless.
 
 ## Headed (Flow's UI)
 
-| Command | Browser mode in v0.112.0 | Why |
+| Command | Browser mode in v0.119.0 | Why |
 |---|---|---|
 | `auth login` | headed | Interactive sign-in; needs a display once |
 | `auth accept-upload-terms` | headed | The account owner records Flow's video upload terms once per profile, in a terminal; headless persistence of the value is unmeasured |
+| `auth open` | headed | Interactive browser session on an existing profile without auto-closing ([#1788](https://github.com/ffroliva/gflow-cli/issues/1788)) |
 | `image batch` | headed | The stay-mounted UI batch drives the composer; on an account served flow.google.com, gflow cannot drive it yet in either mode (exit 36, [#639](https://github.com/ffroliva/gflow-cli/issues/639)), so headless is unmeasured |
 | `image upscale` (menu) | headed | The download menu runs under the kill switch (`GFLOW_CLI_TRANSPORT=ui_automation`), with a proxy, or when the direct request could not be sent; an account served labs.google instead sends Flow's `upsampleImage` request from a headed browser. Headless was refused on one of two accounts while headed passed: after a day of runs, `SPrCad` answered `PUBLIC_ERROR_UNUSUAL_ACTIVITY` to three headless 2K upscales and accepted the headed one (unbilled); the other account passed both ([#1554](https://github.com/ffroliva/gflow-cli/issues/1554)). `--scale 4k` follows the same path |
 | `movie run` (with characters or instruction cards) | headed | Characters are created or attached and instruction cards are synced in Flow's UI, which is not measured headless; scene requests carry no resolution, so no scene goes direct |
@@ -84,13 +87,14 @@ These conditions also send a request that would otherwise go direct to the heade
 
 ## No browser
 
-| Command | Browser mode in v0.112.0 | Why |
+| Command | Browser mode in v0.119.0 | Why |
 |---|---|---|
 | `video assemble` | none | Local ffmpeg processing |
 | `video captions` | none | Local ffmpeg processing |
 | `video transcribe` | none | Calls the configured transcription endpoint |
 | `voice tts` | none | Calls the configured text-to-speech service |
 | `audio narrate` (deprecated) | none | Calls the configured text-to-speech service |
+| `audio generate` | none | Calls ElevenLabs sound generation (`ELEVENLABS_API_KEY`); no Flow account or credits |
 | `docs` | none | Bundled documentation |
 | `data list` | none | Local catalog (every `data` subcommand except `data sync`) |
 | `data sync` | none on the title route; headed on the labs sync | The flow.google.com route reads project titles from Flow's listing (`UpteDb`), then each nameless project's captions and presence (`Zzl0ze`), directly, with no browser ([#1799](https://github.com/ffroliva/gflow-cli/issues/1799), [#1815](https://github.com/ffroliva/gflow-cli/issues/1815)); it runs when `GFLOW_CLI_FLOW_HOST=flow.google.com`, or under `auto` when the profile's last observed host is flow.google.com. Otherwise, including `auto` with no observed host, the labs sync reads each project in the profile's browser |
@@ -144,11 +148,27 @@ flowchart TD
 
 ## Platforms
 
-Measured on Windows. **macOS and Linux are unmeasured**: the headless mint is attempted there
-too, and a refusal is retried once as above. Accounts Flow serves on labs.google are unmeasured
+The headless mint is measured on Windows. **On macOS and Linux it is unmeasured**: it is
+attempted there too, and a refusal is retried once as above. Accounts Flow serves on labs.google are unmeasured
 and take the UI path. A headed launch on Linux with neither `DISPLAY` nor `WAYLAND_DISPLAY` set
 fails with `UiModeUnavailableError` (exit 28); a headless launch needs no display. The headless
 browser announces `HeadlessChrome`; it is not stealth ([ACCOUNT_SAFETY](ACCOUNT_SAFETY.md)).
+
+**The headed window on macOS.** macOS keeps every window on a display, so the off-screen
+[`GFLOW_CLI_BROWSER_WINDOW_POSITION`](CONFIGURATION.md#gflow_cli_browser_window_position)
+lands in the top-left corner, and Chrome makes itself the active app at launch and whenever
+gflow opens a page or brings one to the front. When that position lies on no display (the
+default does), gflow hides the generation Chrome process, as `Cmd-H` would, and keeps it
+hidden until it exits; this hands keyboard focus back to the app you were using. Your own
+Chrome is a different process and is not touched. The window can still show briefly: at
+launch, until gflow's hiding helper first hides it, and each time Chrome
+makes itself active again, until the helper's next check (it checks every 100 ms). Keystrokes
+typed in those moments can reach it. The page keeps
+rendering while hidden, so Flow sees the same headed browser. A position on a display, such
+as `0,0`, shows the window. Hiding is best effort: if gflow cannot find the Chrome process or
+cannot start `osascript`, it logs `browser.macos_hide_skipped` and the window stays visible for
+that run, and a helper that fails after starting leaves it visible with no warning. Measured on
+macOS 26.6 with Chrome 159, one display.
 
 ## Limits per command or job
 
@@ -169,7 +189,10 @@ below (the in-flight count, the start history, the armed page) carries from one 
 - **Show the window:** `--browser-visibility headed` on a generation command,
   `browser_visibility="headed"` on an MCP tool, or `GFLOW_CLI_BROWSER_VISIBILITY=headed`. The
   deprecated `GFLOW_CLI_HEADLESS=false` is `auto` (the old `.env.template` value), not
-  `headed`; `gflow doctor` flags it.
+  `headed`; `gflow doctor` flags it. On macOS also set
+  [`GFLOW_CLI_BROWSER_WINDOW_POSITION`](CONFIGURATION.md#gflow_cli_browser_window_position) to
+  a position on a display, such as `0,0`: at the default off-screen position gflow tries to
+  hide the headed window (see [Platforms](#platforms)).
 - **Kill switch:** `GFLOW_CLI_TRANSPORT=ui_automation` (in the environment or `.env`) sends
   every request through Flow's UI, headed, as before v0.108.0.
 - An explicit `--browser-visibility headless` (or `GFLOW_CLI_BROWSER_VISIBILITY` / the deprecated
@@ -178,3 +201,33 @@ below (the in-flight count, the start history, the armed page) carries from one 
 
 Evidence: [the direct video and headless mint spike](https://github.com/ffroliva/gflow-cli/blob/develop/docs/superpowers/spikes/2026-11-27-direct-video-and-headless-mint.md)
 ([#1371](https://github.com/ffroliva/gflow-cli/issues/1371)).
+
+## `CHROME_BINARY`
+
+Names the Chromium-based browser gflow drives, for sign-in and for every Flow command. Set it when
+your browser is not Google Chrome: Chromium, Helium, Brave, Vivaldi, Edge.
+
+It is read from the process environment only (`os.environ`): `CHROME_BINARY=... gflow ...` and an
+exported shell variable work, a line in `.env` does not. `~` expands, and the value must be an
+executable file or gflow exits 11 naming the variable rather than falling back to a browser you did
+not choose.
+
+- **One browser, both paths.** Sign-in and generation must drive the same browser, or the profile one
+  writes is not the profile the other reads. With the variable set, `gflow auth login` signs in
+  through it (gflow still owns the window, closes it on success and polls the session) and generation
+  launches it with the profile.
+- **Not a channel.** `channel="chrome"` accepts Google Chrome alone, so a configured binary reaches
+  Playwright as `executable_path`, and the two are mutually exclusive.
+- **Without it**, sign-in needs Google Chrome at the paths Playwright hardcodes and otherwise probes
+  `/usr/bin/{google-chrome,chrome,chromium,chromium-browser}`; generation launches Google Chrome, or
+  Playwright's bundled Chromium when no channel is available - and that bundled build must match the
+  installed Playwright (`playwright install chromium` for that version).
+- **Downgrade guard.** When the browser reports a Chromium milestone, gflow refuses to open a profile
+  last written by a newer one, exactly as it does for the bundled engine.
+- `gflow doctor` reports the value as `env.browser_binary` and stops recommending
+  `playwright install chromium` while one is set.
+
+```bash
+CHROME_BINARY=/usr/bin/helium-browser gflow auth login --browser chrome
+CHROME_BINARY=/usr/bin/helium-browser gflow image t2i "a red cube"
+```

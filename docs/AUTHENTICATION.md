@@ -291,6 +291,19 @@ generation then stop with exit 11 (`ProfileLockedError`) and say to close that w
 use another `--profile` ([#984](https://github.com/ffroliva/gflow-cli/issues/984),
 [#1059](https://github.com/ffroliva/gflow-cli/issues/1059)).
 
+### `gflow auth open`
+
+Opens a headed browser on an **existing** profile without auto-closing, holding the profile's exclusive lock until you close the window or press `Ctrl-C`. For Flow's video upload-rights dialog, prefer [`gflow auth accept-upload-terms --profile <name>`](#accepting-flows-video-upload-terms); use `gflow auth open` for general one-time manual steps that live in the browser profile — such as completing an interstitial, identity check, or manual inspection — without risking lock contention or macOS Keychain cookie loss ([#1787](https://github.com/ffroliva/gflow-cli/issues/1787), [#1788](https://github.com/ffroliva/gflow-cli/issues/1788)).
+
+```bash
+gflow auth open                                  # default profile, matching its saved strategy
+gflow auth open --profile work                   # named profile
+gflow auth open --url https://flow.google.com/   # explicit https:// landing URL
+gflow auth open --browser internal               # force Playwright's bundled Chromium
+```
+
+Close the browser window (or press `Ctrl-C`) when finished so cookies and `localStorage` flush to disk and the profile lock is released before running other `gflow` commands. If `gflow` prints a teardown warning (browser close or driver stop timed out or failed), cookies and `localStorage` may not have flushed and a browser process may still hold the profile — close any remaining browser window for that profile before running another `gflow` command. Signing in to a different Google account in the opened window leaves `.gflow_account` stale; run `gflow auth login --profile <name>` when switching accounts so `.gflow_account` is refreshed.
+
 ### `gflow auth status`
 
 Reports where the profile lives, then **proves the session**: it probes the session with the profile's cookies (no credits; on flow.google.com this opens a short-lived headless browser) and exits `0` only when the session is verified — `1` otherwise. Handy for scripts: `gflow auth status && gflow run ...`.
@@ -350,7 +363,7 @@ its public `/about` page (see [KNOWN_ISSUES](../KNOWN_ISSUES.md)) never finishes
 so it needs `gflow auth login`. A profile counts as renewed only when labs.google was seen to
 refresh it: if labs is unreachable or answers unreadably (a network that blocks `labs.google`,
 say), the row is `labs_unverified` and the command exits `1` even though the Flow session
-verifies. A profile another gflow process is using is skipped, not failed. A profile whose session check could not run on this machine is reported as `profile_unavailable` and fails the run (retry it). It cannot bring back a session Google has **revoked**
+verifies. A profile another gflow process is using is skipped, not failed. A profile whose browser setting is not usable (an invalid `CHROME_BINARY`, say) is reported as `configuration_error` with the reason, the other profiles still renew, and the command exits `11`. A profile whose session check could not run on this machine is reported as `profile_unavailable` and fails the run (retry it). It cannot bring back a session Google has **revoked**
 (a password change, "sign out of all devices", an identity re-check). That still needs
 `gflow auth login`. `gflow credits user|list --refresh` runs the same renewal automatically for
 a profile whose credits read fails with an expired session. Over MCP, that case is reached
@@ -652,4 +665,4 @@ A: Handled by the browser during `auth login`. You'll do the MFA challenge once;
 A: Sign out of your Google account from the browser (any browser), then run `gflow auth login` again. The old cookies are now invalid; new ones replace them.
 
 **Q: What happens when My Account cannot be reached during `auth status`?**
-A: On the migrated host, verification first asks My Account. If that request cannot complete, it reads `https://flow.google.com/` in the same cookie context and accepts the session only if the visible project-creation control renders on that exact origin and path. An HTML 200, saved cookies, a public landing page or an identity challenge never authenticate. The probe clicks nothing and submits nothing.
+A: On the migrated host, verification first asks My Account. If that request cannot complete, it reads `https://flow.google.com/` in the same cookie context and accepts the session only if the visible project-creation control, or the home page's projects tab (the home opens on its other tab when Flow last showed that one, where no creation control renders), renders on that exact origin and path. An HTML 200, saved cookies, a public landing page or an identity challenge never authenticate. The probe clicks nothing and submits nothing.

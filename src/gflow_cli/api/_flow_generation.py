@@ -27,7 +27,7 @@ from gflow_cli.api.dto import (
     GenerationCheckpoint,
     GenerationCheckpointObserver,
 )
-from gflow_cli.api.image import IMAGES_MISSING_HINT
+from gflow_cli.api.image import IMAGES_MISSING_HINT, MODEL_LABELS
 from gflow_cli.api.model_catalog import warn_if_retiring
 from gflow_cli.api.recaptcha import TokenMinter
 from gflow_cli.api.transports._common import (
@@ -47,11 +47,14 @@ from gflow_cli.errors import (
     ContentPolicyError,
     FlowApiError,
     FlowHostMigratedError,
+    ModelQuotaReachedError,
     NetworkError,
     TransportTimeoutError,
     WireFormatError,
 )
 from gflow_cli.paths import adjust_key_extension, looks_like_video
+from gflow_cli.profile_store import PROFILE_DIR_PREFIX
+from gflow_cli.services.image_usage import quota_reset_estimate
 from gflow_cli.services.model_catalog import resolve_local_catalog
 from gflow_cli.storage import AnyPath, storage_path, write_asset_async
 
@@ -135,27 +138,39 @@ async def _submit_images(
     on_checkpoint: GenerationCheckpointObserver | None,
     name_resolver: Callable[[str], str | None] | None,
 ) -> list[GeneratedImage]:
-    """Send the image request: through the refusal retry loop when the transport can."""
-    # A class-level lookup: a mock transport answers every instance attribute.
-    if hasattr(type(surface.transport), "generate_images_ui"):
-        return await surface._images_through_retry(  # pyright: ignore[reportPrivateUsage]
+    """Send the image request, naming the refused model when Flow reports its quota (#1999)."""
+
+    try:
+        # A class-level lookup: a mock transport answers every instance attribute.
+        if hasattr(type(surface.transport), "generate_images_ui"):
+            return await surface._images_through_retry(  # pyright: ignore[reportPrivateUsage]
+                project_id=project_id,
+                request=request,
+                on_checkpoint=on_checkpoint,
+                name_resolver=name_resolver,
+            )
+        if on_checkpoint is not None:
+            on_checkpoint(GenerationCheckpoint(phase="submit_attempted"))
+        # Passed only when set: duck-typed transports that predate #546 keep working.
+        resolver_kw: dict[str, Any] = (
+            {} if name_resolver is None else {"name_resolver": name_resolver}
+        )
+        images = await cast("FlowTransportStrategy", surface.transport).generate_images(
             project_id=project_id,
             request=request,
-            on_checkpoint=on_checkpoint,
-            name_resolver=name_resolver,
+            **resolver_kw,
         )
-    if on_checkpoint is not None:
-        on_checkpoint(GenerationCheckpoint(phase="submit_attempted"))
-    # Kwarg passed only when set: keeps duck-typed fakes/transports that
-    # predate #546 working, while the Protocol documents the seam.
-    resolver_kw: dict[str, Any] = {} if name_resolver is None else {"name_resolver": name_resolver}
-    # _drive_images_generation refused a missing transport before the mint.
-    images = await cast("FlowTransportStrategy", surface.transport).generate_images(
-        project_id=project_id,
-        request=request,
-        **resolver_kw,
-    )
-    return [surface._observed(i, retried=False) for i in images]  # pyright: ignore[reportPrivateUsage]
+        return [surface._observed(i, retried=False) for i in images]  # pyright: ignore[reportPrivateUsage]
+    except ModelQuotaReachedError as exc:
+        exc.with_model(MODEL_LABELS.get(request.model, request.model.value))
+        profile = surface.profile_dir.name.removeprefix(PROFILE_DIR_PREFIX)
+        exc.resets_at = await asyncio.to_thread(
+            quota_reset_estimate,
+            profile,
+            request.model.value,
+            surface.settings.resolved_db_path(),
+        )
+        raise
 
 
 def _relay_remote_started(
@@ -180,6 +195,9 @@ def _relay_remote_started(
     return _relay
 
 
+_LH3_HOST = "lh3.googleusercontent.com"
+
+
 def _strip_query(url: str) -> str:
     """Return ``url`` with its query string and fragment removed.
 
@@ -190,7 +208,9 @@ def _strip_query(url: str) -> str:
     exception. See docs/SECURITY.md ("No cookies, no tokens, no API keys").
     """
     parts = urlsplit(url)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    # An ``/asb/<token>`` path is itself the capability to fetch the image: keep it out too.
+    path = "/asb/<redacted>" if parts.path.startswith("/asb/") else parts.path
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
 def _validate_fife_url(url: str) -> None:
@@ -216,8 +236,14 @@ def _validate_fife_url(url: str) -> None:
         raise ValueError(msg)
     host = parts.hostname or ""
     # flow.google.com: agent-only image tiles serve from an opaque /asb/ URL there (2026-10-04).
+    # Since 2026-12-10 some accounts get the image on an iFxMud status reply as
+    # ``lh3.googleusercontent.com/asb/<token>`` (#1954): that one host, that one path only.
+    lh3_asb = host == _LH3_HOST and parts.path.startswith("/asb/")
     if not (
-        host == "flow-content.google" or host.endswith(".google") or host == _MIGRATED_FLOW_HOST
+        host == "flow-content.google"
+        or host.endswith(".google")
+        or host == _MIGRATED_FLOW_HOST
+        or lh3_asb
     ):
         msg = f"Refusing download from unexpected host: {host!r}"
         raise ValueError(msg)
@@ -307,12 +333,18 @@ class GenerationSurface(WorkspaceSurface):
         finally:
             self._checkin_page(page)
 
-    async def download(self, name_or_url: str, out_path: Path) -> Path:
+    async def download(
+        self, name_or_url: str, out_path: Path, *, check_final_host: bool = False
+    ) -> Path:
         """Download an asset (image or video) to `out_path`. Returns out_path.
 
         Retries 5xx (transient CDN hiccups) via the tenacity layer. 429 from
         Google's CDN on signed URLs is rare-to-impossible in practice but the
         retry predicate handles it uniformly if it ever happens.
+
+        ``check_final_host`` refuses a response whose redirects ended off Google's
+        download hosts (SSRF guard, as in :meth:`download_image`), for a URL taken
+        from a server reply.
         """
         url = (
             name_or_url
@@ -330,6 +362,8 @@ class GenerationSurface(WorkspaceSurface):
                 self._checkin_page(page)
 
         resp = await self._run_with_retry(attempt, route=route)
+        if check_final_host:
+            _validate_fife_final_url(str(resp.url))
         # Strip query string before logging — signed CDN URLs carry
         # bearer-style tokens (Signature=, Expires=) that must not
         # leak via str(exc) or log lines. See docs/SECURITY.md.
@@ -635,6 +669,10 @@ class GenerationSurface(WorkspaceSurface):
             raise RuntimeError(
                 msg,
             )
+        # Flow's date, so it is read on Flow's path: another provider never comes through here.
+        warn_if_retiring(
+            req.model, today=_today(), resolution=resolve_local_catalog(self.profile_dir)
+        )
         page_owned_fn = getattr(self.transport, "uses_page_owned_image_recaptcha", None)
         page_owned = callable(page_owned_fn) and bool(page_owned_fn())
         if page_owned:
